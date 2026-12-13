@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""
+Build a recon APK: same game, but libgenoa.so talks to YOUR mock server.
+
+  python patch_apk.py 192.168.1.50      (your PC's LAN IP)
+
+What it does: finds three hard-coded backend URLs inside libgenoa.so,
+overwrites them in place with http://<ip>:<port> (shorter, NUL padded, so
+nothing else in the file moves), drops the old signature, then signs +
+zipaligns with uber-apk-signer. Output goes to out/.
+"""
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ORIGINAL = ROOT.parent / "Minecraft+Earth_0.33.0_APKPure.apk"
+# base/ holds the original with the Java-side license check forced to "licensed"
+LICENSED = ROOT / "base" / "MinecraftEarth_licensed_base.apk"
+SRC = LICENSED if LICENSED.exists() else ORIGINAL
+OUT = ROOT / "out"
+SIGNER = ROOT / "tools" / "uber-apk-signer-1.3.0.jar"
+LIB = "lib/arm64-v8a/libgenoa.so"
+
+# (original string in the binary, port on the mock server, keep trailing slash)
+TARGETS = [
+    (b"https://locator.mceserv.net", 8081, False),
+    (b"https://genoasvcdev.azureedge.net/", 8082, True),
+    (b"https://meeservices-staging.azurewebsites.net/", 8083, True),
+]
+
+
+# Binary code patches in libgenoa.so: (file offset == vaddr for this lib, expected original 32-bit words, replacement words, note)
+CODE_PATCHES = [
+    (0x1D2E0E4,
+     [0xB940A808, 0x320003E9, 0x1AC12129, 0x6A09011F, 0x1A9F07E0, 0xD65F03C0],
+     [0xB4000080,   # cbz  x0, +0x10        if the object is NULL, return false instead of crashing
+      0xB940A808,   # ldr  w8, [x0,#0xa8]
+      0x1AC12508,   # lsr  w8, w8, w1
+      0x12000100,   # and  w0, w8, #1       same result as the old (flags >> bit) & 1
+      0xD65F03C0,   # ret
+      0xD65F03C0],  # ret
+     "hasFlag(obj, bit): make it NULL-safe (startup crash while building the sunset screen)"),
+    (0x1D2B798,
+     [0xF81E0FF4,0xA9017BF3,0xA9007D1F,0xAA0003F4,0xF9404400,0xAA0803F3,0xB4000120,0x97C771A7,0xF9000660,
+      0xB4000060,0xF9404288,0xF9000268,0xA9417BF3,0xF84207F4,0xD65F03C0,0xF900067F,0xA9417BF3,0xF84207F4],
+     [0xB4000200,   # cbz x0, null_case      NEW: 'this' is NULL -> return an empty shared_ptr
+      0xF81E0FF4,0xA9017BF3,0xA9007D1F,0xAA0003F4,0xF9404400,0xAA0803F3,
+      0xB40000C0,   # cbz x0, end            (was +0x24, retargeted to the shifted epilogue)
+      0x97C771A6,   # bl  0xf07e50           (same call, one slot lower)
+      0xF9000660,
+      0xB4000060,   # cbz x0, end
+      0xF9404288,0xF9000268,0xA9417BF3,0xF84207F4,0xD65F03C0,
+      0xA9007D1F,   # null_case: stp xzr,xzr,[x8]
+      0xD65F03C0],  # ret
+     "getter at 0x1d2b798 (this->+0x88 weak/shared ptr): make it NULL-safe (2nd startup crash, fault addr 0x88)"),
+    (0xF670C0, [0]*7,
+     [0xB40000A0,0xF9400008,0xF940A101,0xF84107FE,0xD61F0020,0xF84107FE,0xD65F03C0],
+     "code cave: null-checked version of the tail of 0x1282888 (virtual call via vtable+0x140; returns false if the service is NULL)"),
+    (0x1282890, [0xF9400008], [0x17F3920C],
+     "0x1282888: jump into the code cave above (crash #3, null service at fault addr 0x0)"),
+    (0x1E9FC84, [0x394002B7], [0x52800037],
+     "onAttemptSignInResult @0x1e9fc38: 'ldrb w23,[x21]' -> 'mov w23,#1' = pretend the silent Xbox sign-in succeeded (skips the sign-in UI) [EXPERIMENT]"),
+    (0xF670E0, [0,0,0,0], [0xB4000060,0xB9405800,0xD65F03C0,0xD65F03C0],
+     "code cave #2: null-safe getter 'return this->+0x58 (int)'; returns 0 if this is NULL"),
+    (0x1D2A4DC, [0xB9405800], [0X17C8F301],
+     "crash #4 (BackgroundTask worker, fault addr 0x58): trivial getter at 0x1d2a4dc -> jump to null-safe copy in cave #2"),
+    # ---- build #7: full game logging into logcat (tag "Minecraft") ----
+    (0x4A17B80, [0x9000DB48,0xF9446908,0x39400100,0xD65F03C0],
+     [0x52800020,0xD65F03C0,0xD503201F,0xD503201F],
+     "BedrockLog::isLoggingEnabled: always return true (mov w0,#1; ret)"),
+    (0x4A17BC0, [0x54000280], [0xD503201F],
+     "BedrockLog::log: NOP the priority-filter branch so every priority is logged"),
+    (0x4A17BD4, [0x540001E0], [0xD503201F],
+     "BedrockLog::log: NOP the area-filter branch so every log area is logged"),
+    # ---- build #12 (EXPERIMENT): fake a successful Xbox Live sign-in result ----
+    # Result callback @ghidra 0x1bc0338 logs 'signInToXboxLiveAndPlayFab(%s) - %s' and then forwards the result object (x21):
+    # +0x10 byte = succeeded flag, +0x20 int = sign-in status (0 = success), +0x28 byte = silent flag.
+    # We force succeeded=1, status=0 before anything reads it, so the sign-in state machine goes on to the Genoa sign-in.
+    (0xF67160, [0,0,0,0,0],
+     [0xAA0003F5,   # mov  x21, x0            (the instruction we replaced at 0x1ac0350)
+      0x52800028,   # mov  w8, #1
+      0x390042A8,   # strb w8, [x21,#0x10]    succeeded = true
+      0xB90022BF,   # str  wzr,[x21,#0x20]    status = 0 (success)
+      0x142D6479],  # b    0x1ac0354          back into the callback
+     "code cave #4: force the Xbox sign-in result to 'succeeded' (flag +0x10 = 1, status +0x20 = 0)"),
+    (0x1AC0350, [0xAA0003F5], [0x17D29B84],
+     "Xbox sign-in result callback @0x1bc0338: 'mov x21,x0' -> jump to cave #4 (fake successful Xbox Live sign-in) [EXPERIMENT]"),
+    # ---- build #13 (EXPERIMENT): suppress the "Time to Sunset" end-of-service popup ----
+    # ECS system handler @ghidra 0x2eb0bc8 (called from 0x2eafb1c): when an entity with the sunset marker exists and nothing is added/removed
+    # it builds + pushes 'sunset_shutdown_screen' via wrapper 0x262f500 (call at 0x2eb0c64). The handler keeps no state we need -> return at once.
+    (0x2DB0BC8, [0xD103C3FF], [0xD65F03C0],
+     "sunset_shutdown_screen pusher @0x2eb0bc8: 'sub sp,sp,#0xf0' -> 'ret' (never show the end-of-service popup) [EXPERIMENT]"),
+    # ---- build #9: UI tree walker guard (crash #5, intermittent null root control) ----
+    (0xF67140, [0,0,0,0],
+     [0xB4000060, 0xD10283FF, 0x1437b81b, 0xD65F03C0],
+     "code cave #3: null-safe entry for the VisualTree walker: if node==NULL return, else run the original prologue and continue at 0x1d551b4"),
+    (0x1D551B0, [0xD10283FF], [0x17c847e4],
+     "VisualTree walker @0x1d551b0 (called by LayoutManager::update on the 'Background screen loading' thread): jump to cave #3 (crash #5: fault addr 0x64, tree root NULL)"),
+]
+
+
+# OPTIONAL experiments, only applied with --clamp-mode (python patch_apk.py <ip> --debug --clamp-mode)
+# gameplay-mode factory @0x2c0bc58: 'ldr w9,[x2,#0xc8]; cmp w9,#3; b.hi <return NULL>'. When the mode record holds a value outside 0..3
+# (our server never sets it) the factory returns NULL and InGamePlayScreen dies on its first frame (fault addr 0xfc).
+# Experiment: turn the 'b.hi' into 'csel w9,wzr,w9,hi' so an out-of-range mode simply becomes mode 0.
+OPTIONAL_PATCHES = [
+    (0x2C0BC70, [0x54000428], [0x1A8983E9],
+     "gameplay-mode factory @0x2c0bc58: out-of-range mode (>3) is clamped to 0 instead of returning NULL [EXPERIMENT --clamp-mode]"),
+]
+CLAMP_MODE = "--clamp-mode" in sys.argv
+
+
+def apply_code_patches(data):
+    data = bytearray(data)
+    for off, old, new, note in CODE_PATCHES + (OPTIONAL_PATCHES if CLAMP_MODE else []):
+        cur = struct.unpack_from("<%dI" % len(old), data, off)
+        if list(cur) != old:
+            sys.exit(f"code patch at {off:#x} does not match the expected original bytes ({note})")
+        struct.pack_into("<%dI" % len(new), data, off, *new)
+        print(f"  code patch @ {off:#x}: {note}")
+    return bytes(data)
+
+
+# ---- build #8: PlayFab redirect (PlayFab SDK GetUrl @0x1cbfcb8 builds  "https://" + titleId + ".playfabapi.com" + path) ----
+# The literal "https://" (len 8) is replaced by  "http://<ip>:8084/pf/"  held in a zeroed gap of .text, so the game calls
+#   http://<ip>:8084/pf/11509.playfabapi.com/Client/LoginWithCustomID   -> served by mock_server.py (label "playfab")
+PF_STR_OFF = 0xF67100
+PF_SITE = 0x1CBFCE8   # adrp x1,<"https://"> ; add x1,x1,#lo ; mov w2,#8
+
+
+def _adrp(rd, pc, target):
+    imm = ((target & ~0xFFF) - (pc & ~0xFFF)) >> 12
+    imm &= (1 << 21) - 1
+    return 0x90000000 | ((imm & 3) << 29) | ((imm >> 2) << 5) | rd
+
+
+def apply_playfab_redirect(data, ip):
+    data = bytearray(data)
+    old = list(struct.unpack_from("<3I", data, PF_SITE))
+    # sanity: our encoder must reproduce the original adrp ("https://" literal page 0x5181000), add #0x4d1, orr w2,wzr,#8
+    if _adrp(1, PF_SITE, 0x5181000) != old[0] or old[1] != 0x91000000 | (0x4D1 << 10) | (1 << 5) | 1 or old[2] != 0x321D03E2:   # old[2] = orr w2,wzr,#8
+        sys.exit("PlayFab redirect: bytes at %#x are not the expected adrp/add/mov (%s)" % (PF_SITE, [hex(x) for x in old]))
+    text = f"http://{ip}:8084/pf/".encode() + b"\x00"
+    if any(data[PF_STR_OFF:PF_STR_OFF + len(text) + 4]):
+        sys.exit("PlayFab redirect: gap at %#x is not empty" % PF_STR_OFF)
+    data[PF_STR_OFF:PF_STR_OFF + len(text)] = text
+    new = [_adrp(1, PF_SITE, PF_STR_OFF),
+           0x91000000 | ((PF_STR_OFF & 0xFFF) << 10) | (1 << 5) | 1,
+           0x52800002 | ((len(text) - 1) << 5)]
+    struct.pack_into("<3I", data, PF_SITE, *new)
+    print(f"  playfab redirect @ {PF_SITE:#x}: 'https://' -> {text[:-1].decode()}  (string at {PF_STR_OFF:#x})")
+    return bytes(data)
+
+
+# ---- build #10: register the sunset screens in genoa_base/ui/_ui_defs.json ----
+# The APK ships ui/sunset_overlay_screen.json and ui/sunset_shutdown_screen.json (and lists them in contents.json) but
+# _ui_defs.json does not load them, so createUIScene() finds no definition -> NULL root control -> crashes (#5, #6).
+UI_DEFS = "assets/resource_packs/genoa_base/ui/_ui_defs.json"
+
+
+def patch_ui_defs(data):
+    txt = data.decode("utf-8")
+    anchor = '    "ui/store_common.json",'
+    if anchor not in txt or "sunset_shutdown_screen" in txt:
+        sys.exit("_ui_defs.json is not in the expected shape")
+    txt = txt.replace(anchor, '    "ui/sunset_overlay_screen.json",\r\n    "ui/sunset_shutdown_screen.json",\r\n' + anchor, 1) if "\r\n" in txt else \
+          txt.replace(anchor, '    "ui/sunset_overlay_screen.json",\n    "ui/sunset_shutdown_screen.json",\n' + anchor, 1)
+    print("  ui defs: registered sunset_overlay_screen + sunset_shutdown_screen in", UI_DEFS)
+    return txt.encode("utf-8")
+
+
+# ---- build #11: allow cleartext HTTP (PlayFab goes through Java OkHttp, which Android's network policy blocks for http://) ----
+# res/xml/network_security_config.xml is compiled binary XML (UTF-8 string pool, no resource map). We append the string
+# "cleartextTrafficPermitted" and add the attribute (boolean true) to <base-config>.
+NSC = "res/xml/network_security_config.xml"
+
+
+def patch_nsc(data):
+    d = bytearray(data)
+    if struct.unpack_from("<H", d, 0)[0] != 0x0003 or struct.unpack_from("<H", d, 8)[0] != 0x0001:
+        sys.exit("network_security_config.xml: unexpected binary XML layout")
+    pool = 8
+    ptype, hdr, psize, scount, stcount, flags, sstart, ystart = struct.unpack_from("<HHIIIIII", d, pool)
+    if not (flags & 0x100) or stcount != 0:
+        sys.exit("network_security_config.xml: expected a UTF-8 pool without styles")
+    offs = list(struct.unpack_from(f"<{scount}I", d, pool + hdr))
+    sdata = bytes(d[pool + sstart: pool + psize])
+
+    def get(i):
+        o = offs[i]
+        n = sdata[o]; o += 1 if not (sdata[o] & 0x80) else 2      # char count (u8 form)
+        bl = sdata[o]; o += 1
+        return sdata[o:o + bl].decode()
+    names = [get(i) for i in range(scount)]
+    if "cleartextTrafficPermitted" in names:
+        print("  nsc: cleartext attribute already present"); return bytes(d)
+    base_idx = names.index("base-config")
+    name = b"cleartextTrafficPermitted"
+    entry = bytes([len(name), len(name)]) + name + b"\0"
+    new_idx = scount
+    offs.append(len(sdata))
+    sdata2 = sdata + entry
+    sdata2 += b"\0" * (-len(sdata2) % 4)
+    new_sstart = hdr + 4 * (scount + 1)
+    new_pool = struct.pack("<HHIIIIII", ptype, hdr, new_sstart + len(sdata2), scount + 1, 0, flags, new_sstart, 0)
+    new_pool += struct.pack(f"<{scount + 1}I", *offs) + sdata2
+    out = bytearray(d[:pool]) + new_pool
+    pos = pool + psize
+    done = False
+    while pos < len(d):
+        ctype, chdr, csize = struct.unpack_from("<HHI", d, pos)
+        chunk = bytearray(d[pos:pos + csize])
+        if ctype == 0x0102 and not done:
+            ns, nm = struct.unpack_from("<ii", chunk, 16)
+            acount = struct.unpack_from("<H", chunk, 28)[0]
+            if nm == base_idx and acount == 0:
+                attr = struct.pack("<iiiHBBI", -1, new_idx, -1, 8, 0, 0x12, 0xFFFFFFFF)
+                chunk += attr
+                struct.pack_into("<H", chunk, 28, 1)
+                struct.pack_into("<I", chunk, 4, len(chunk))
+                done = True
+        out += chunk
+        pos += csize
+    if not done:
+        sys.exit("network_security_config.xml: <base-config> not found")
+    struct.pack_into("<I", out, 4, len(out))
+    print("  nsc: cleartextTrafficPermitted=true added to <base-config>")
+    return bytes(out)
+
+# ---- build #14 (optional, `--debug`): make the app debuggable so `adb shell run-as com.mojang.minecraftearth ...` can look inside its private files ----
+MANIFEST = "AndroidManifest.xml"
+
+
+def patch_manifest_debuggable(data):
+    d = bytearray(data)
+    pos = 8
+    resmap = None
+    app_idx = None
+    while pos < len(d):
+        t, h, sz = struct.unpack_from("<HHI", d, pos)
+        if t == 0x0180:
+            resmap = struct.unpack_from("<%dI" % ((sz - 8) // 4), d, pos + 8)
+        pos += sz
+    if resmap is None or 0x0101000f not in resmap:
+        sys.exit("manifest: no android:debuggable in the resource map")
+    dbg_idx = resmap.index(0x0101000f)              # string-pool index of the attribute name 'debuggable'
+    # find the string index of 'application'
+    ptype, hdr, psize, scount, stcount, flags, sstart, ystart = struct.unpack_from("<HHIIIIII", d, 8)
+    offs = struct.unpack_from(f"<{scount}I", d, 8 + hdr)
+    utf8 = bool(flags & 0x100)
+    def get(i):
+        o = 8 + sstart + offs[i]
+        if utf8:
+            o += 1 if not (d[o] & 0x80) else 2
+            bl = d[o]; o += 1
+            if bl & 0x80:
+                bl = ((bl & 0x7f) << 8) | d[o + 1]; o += 1
+            return bytes(d[o:o + bl]).decode("utf8", "replace")
+        n = struct.unpack_from("<H", d, o)[0]
+        return bytes(d[o + 2:o + 2 + 2 * n]).decode("utf-16le")
+    app_idx = next(i for i in range(scount) if get(i) == "application")
+    pos = 8 + psize
+    while pos < len(d):
+        t, h, sz = struct.unpack_from("<HHI", d, pos)
+        if t == 0x0102 and struct.unpack_from("<i", d, pos + 20)[0] == app_idx:
+            acount = struct.unpack_from("<H", d, pos + 28)[0]
+            base = pos + 36
+            for k in range(acount):
+                a = base + 20 * k
+                if struct.unpack_from("<i", d, a + 4)[0] == dbg_idx:
+                    struct.pack_into("<I", d, a + 16, 0xFFFFFFFF)
+                    print("  manifest: android:debuggable set to true")
+                    return bytes(d)
+            sys.exit("manifest: <application> has no android:debuggable attribute to flip")
+        pos += sz
+    sys.exit("manifest: <application> not found")
+
+
+def patch_lib(data, ip):
+    for old, port, slash in TARGETS:
+        new = f"http://{ip}:{port}{'/' if slash else ''}".encode()
+        if len(new) > len(old):
+            sys.exit(f"replacement {new.decode()} is longer than the original {old.decode()}")
+        needle = old + b"\x00"
+        if data.count(needle) != 1:
+            sys.exit(f"expected exactly one {old.decode()} in {LIB}, found {data.count(needle)}")
+        data = data.replace(needle, new + b"\x00" * (len(needle) - len(new)))
+        print(f"  {old.decode()}  ->  {new.decode()}")
+    return apply_playfab_redirect(apply_code_patches(data), ip)
+
+
+def main():
+    if len(sys.argv) not in (2, 3, 4):
+        sys.exit("usage: python patch_apk.py <backend-ip> [--debug]   (10.0.2.2 for the Android Studio emulator, your PC's LAN IP for a real phone)")
+    ip = sys.argv[1]
+    debug = "--debug" in sys.argv[2:]
+    if not SRC.exists():
+        sys.exit(f"source APK not found: {SRC}")
+    OUT.mkdir(exist_ok=True)
+    print("Source APK:", SRC.name)
+    print("Patching", LIB)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        unsigned = tmp / "build.apk"
+        with zipfile.ZipFile(SRC) as zin, zipfile.ZipFile(unsigned, "w") as zout:
+            for info in zin.infolist():
+                name = info.filename
+                if name.startswith("META-INF/") and name.upper().endswith((".MF", ".SF", ".RSA", ".DSA", ".EC")):
+                    continue  # old signature, re-signed below
+                data = zin.read(name)
+                if name == LIB:
+                    data = patch_lib(data, ip)
+                elif name == UI_DEFS:
+                    data = patch_ui_defs(data)
+                elif name == NSC:
+                    data = patch_nsc(data)
+                elif name == MANIFEST and debug:
+                    data = patch_manifest_debuggable(data)
+                zi = zipfile.ZipInfo(name, info.date_time)
+                zi.compress_type = info.compress_type
+                zi.external_attr = info.external_attr
+                zout.writestr(zi, data)
+        print("Signing + aligning ...")
+        subprocess.run(["java", "-jar", str(SIGNER), "-a", str(unsigned), "--out", str(tmp / "signed"), "--allowResign"], check=True)
+        signed = sorted((tmp / "signed").glob("*.apk"))
+        if not signed:
+            sys.exit("signing failed: no signed APK was produced")
+        final = OUT / f"MinecraftEarth_{ip}.apk"
+        shutil.copyfile(signed[-1], final)
+    print("\nDone. Install this one:", final)
+
+
+if __name__ == "__main__":
+    main()

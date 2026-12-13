@@ -1,0 +1,11 @@
+{
+ "result": {
+  "potions": [],
+  "miniFigs": [],
+  "miniFigRecords": [],
+  "activeEffects": []
+ },
+ "expiration": null,
+ "continuationToken": null,
+ "updates": {}
+}

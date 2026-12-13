@@ -1,0 +1,60 @@
+{
+ "result": {
+  "crafting": {
+   "11b97c10-563a-5ff8-858a-f40a90fabeb8": {
+    "sessionId": null,
+    "recipeId": null,
+    "output": null,
+    "escrow": [],
+    "completed": 0,
+    "available": 0,
+    "total": 0,
+    "nextCompletionUtc": null,
+    "totalCompletionUtc": null,
+    "state": "Empty",
+    "boostState": null,
+    "unlockPrice": null,
+    "streamVersion": 0
+   },
+   "afe82750-c6ac-5348-af0c-b43227c10ccb": {
+    "sessionId": null,
+    "recipeId": null,
+    "output": null,
+    "escrow": [],
+    "completed": 0,
+    "available": 0,
+    "total": 0,
+    "nextCompletionUtc": null,
+    "totalCompletionUtc": null,
+    "state": "Empty",
+    "boostState": null,
+    "unlockPrice": null,
+    "streamVersion": 0
+   }
+  },
+  "smelting": {
+   "10abd1b2-efb1-5c88-ae1a-b937506fcc36": {
+    "sessionId": null,
+    "recipeId": null,
+    "output": null,
+    "escrow": [],
+    "completed": 0,
+    "available": 0,
+    "total": 0,
+    "nextCompletionUtc": null,
+    "totalCompletionUtc": null,
+    "state": "Empty",
+    "boostState": null,
+    "unlockPrice": null,
+    "streamVersion": 0,
+    "fuel": null,
+    "burning": null,
+    "hasSufficientFuel": false,
+    "heatAppliedToCurrentItem": 0
+   }
+  }
+ },
+ "expiration": null,
+ "continuationToken": null,
+ "updates": {}
+}

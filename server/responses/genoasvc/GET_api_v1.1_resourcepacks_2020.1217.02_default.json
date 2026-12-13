@@ -1,0 +1,18 @@
+{
+ "result": [
+  {
+   "resourcePackId": "dba38e59-091a-4826-b76a-a08d7de5a9e2",
+   "resourcePackVersion": "2020.1214.4",
+   "parsedResourcePackVersion": [
+    2020,
+    1214,
+    4
+   ],
+   "order": 0,
+   "relativePath":"genoa-2020.1214.4.mcpack"
+  }
+ ],
+ "expiration": null,
+ "continuationToken": null,
+ "updates": {}
+}

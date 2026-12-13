@@ -1,0 +1,11 @@
+{
+ "bpm": 16,
+ "offset": [
+  0,
+  33,
+  0
+ ],
+ "fullsize": false,
+ "mode": "BuildplatePlay",
+ "_help": "edit and relaunch only the GAME (read on every request, no backend restart). bpm = blocks per metre (1 = giant, 16 = tabletop); offset = plate point at the AR anchor (plate spans x,z -8..7 so centre is 0,0); mode = Buildplate | BuildplatePlay | SharedBuildplatePlay"
+}

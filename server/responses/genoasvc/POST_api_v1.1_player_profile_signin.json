@@ -1,0 +1,15 @@
+{
+  "result": {
+    "authenticationToken": "meritas-local-genoa-auth-token",
+    "tokens": {},
+    "updates": {},
+    "basePath": "",
+    "mrToken": null,
+    "mixedReality": null,
+    "streams": null,
+    "clientProperties": null
+  },
+  "expiration": null,
+  "continuationToken": null,
+  "updates": {}
+}

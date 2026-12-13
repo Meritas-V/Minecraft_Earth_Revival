@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.bak*
+server/logs/
+server/player_save.json
+server/responses/genoasvc/GET_api_v1.1_inventory_catalogv3.json
+server/responses/genoasvc/GET_api_v1.1_inventory_survival.json
+server/responses/genoasvc/GET_api_v1.1_recipes.json
+server/responses/genoasvc/variants/
+server/static/
+out/
+base/
+tools/
+*.apk
+*.mcpack
+*.zip

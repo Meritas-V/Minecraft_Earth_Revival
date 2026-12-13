@@ -1,0 +1,53 @@
+{
+  "serviceEnvironments": {
+    "production": {
+      "serviceUri": "http://{{HOST}}:8082",
+      "cdnUri": "http://{{HOST}}:8082",
+      "playfabTitleId": "20CA2"
+    }
+  },
+  "supportedEnvironments": {
+    "2020.1217.02": [
+      "production"
+    ],
+    "2020.1217.03": [
+      "production"
+    ],
+    "0.33.0": [
+      "production"
+    ],
+    "0.33.0.0": [
+      "production"
+    ],
+    "2020121703": [
+      "production"
+    ]
+  },
+  "result": {
+    "serviceEnvironments": {
+      "production": {
+        "serviceUri": "http://{{HOST}}:8082",
+        "cdnUri": "http://{{HOST}}:8082",
+        "playfabTitleId": "20CA2"
+      }
+    },
+    "supportedEnvironments": {
+      "2020.1217.02": [
+        "production"
+      ],
+      "2020.1217.03": [
+        "production"
+      ],
+      "0.33.0": [
+        "production"
+      ],
+      "0.33.0.0": [
+        "production"
+      ],
+      "2020121703": [
+        "production"
+      ]
+    }
+  },
+  "updates": {}
+}
