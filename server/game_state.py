@@ -115,15 +115,19 @@ def fit_hotbar(sv):
 def survival(sv):
     base = json.loads((RESP / "GET_api_v1.1_inventory_survival.json").read_text(encoding="utf-8"))
     o = owned(sv)
+    hb = fit_hotbar(sv) if "hotbar" in sv else None
+    hbsum = {}                        # 13 Dec: the client lists the hotbar stacks ON TOP of the inventory list, so the list must only hold what is NOT in the hotbar
+    for sl in (hb or []):
+        if sl: hbsum[sl["id"]] = hbsum.get(sl["id"], 0) + sl.get("count", 0)
     st = base["result"]["stackableItems"]
     tmpl = st[0]
     items = []
     for n in ITEM_NAMES:
-        e = dict(tmpl); e["id"] = ITEM_ID[n]; e["owned"] = o.get(n, 0)
+        e = dict(tmpl); e["id"] = ITEM_ID[n]; e["owned"] = max(0, o.get(n, 0) - hbsum.get(ITEM_ID[n], 0))
         items.append(e)
     base["result"]["stackableItems"] = items
-    if "hotbar" in sv:
-        base["result"]["hotbar"] = fit_hotbar(sv)
+    if hb is not None:
+        base["result"]["hotbar"] = hb
     return base
 
 # ---------- crafting / smelting ----------
@@ -162,9 +166,9 @@ def start(kind, bid, body):
             o[n] = max(0, o.get(n, 0) - q)
     sv["owned"] = o
     out_n = ID_ITEM.get(r["output"]["itemId"])
-    out_q = r["output"]["quantity"] * mult
+    out_q = r["output"]["quantity"] * mult          # total that will be credited on collect
     slot.update({"sessionId": _pick(body, "sessionId", default=str(uuid.uuid4())), "recipeId": rid,
-                 "output": {"itemId": r["output"]["itemId"], "quantity": out_q}, "escrow": [],
+                 "output": {"itemId": r["output"]["itemId"], "quantity": r["output"]["quantity"]}, "escrow": [],   # 13 Dec: PER-UNIT quantity; the client multiplies it by "available" (5 sand showed 25 when this held the total)
                  "completed": mult, "available": mult, "total": mult,
                  "nextCompletionUtc": None, "totalCompletionUtc": now(),
                  "state": "Completed", "streamVersion": slot.get("streamVersion", 0) + 1})
@@ -180,10 +184,11 @@ def collect(kind, bid, body):
     if out:
         n = ID_ITEM.get(out["itemId"])
         o = owned(sv)
+        amt = out["quantity"] * max(1, int(slot.get("available") or 1))     # quantity is per unit, "available" = how many are done
         if n:
-            o[n] = o.get(n, 0) + out["quantity"]
+            o[n] = o.get(n, 0) + amt
         sv["owned"] = o
-        inv.append({"id": out["itemId"], "amount": out["quantity"]})
+        inv.append({"id": out["itemId"], "amount": amt})
     ns = empty_slot(kind); ns["streamVersion"] = slot.get("streamVersion", 0) + 1
     put_slot(sv, bid, ns); store(sv)
     print(f"           -> {kind} {bid[:8]} collected {inv}", flush=True)
@@ -220,8 +225,29 @@ ROUTE = re.compile(r"^/api/v1\.1/(crafting|smelting)/([^/]+)(?:/(\w+))?$")
 PLAYER_LEVEL = 50
 PROFILE_RE = re.compile(r"^/api/v1\.1/player/profile/[0-9A-Fa-f]{8,}$")
 
+# health is shared with the Bedrock server through player_state.json: {"health": 0-20, "eaten": total healing from food}
+STATE = HERE / "player_state.json"
+MAX_HP = 20.0
+CONSUME_RE = re.compile(r"^/api/v1\.1/inventory/survival/([0-9A-Fa-f-]{36})/consume$")
+def player_state():
+    try: d = json.loads(STATE.read_text()); return {"health": float(d["health"]), "eaten": float(d.get("eaten", 0))}
+    except (OSError, ValueError, KeyError): return {"health": MAX_HP, "eaten": 0.0}
+def consume(item):
+    """eat one: takes it out of the inventory and adds its healing. Answer = the player profile, the client reads healthPercentage from it (02e13f0c)"""
+    sv = load(); name = ID_ITEM.get(item); o = owned(sv)
+    heal = itemdefs.FOOD_HEAL.get(itemdefs.split(name)[0], 1) if name and itemdefs.split(name)[0] in itemdefs.FOOD else 0
+    if not heal or o.get(name, 0) <= 0:
+        print(f"           [eat] {name or item}: not food or none left", flush=True); return 200, character_profile()
+    o[name] -= 1; sv["owned"] = o; sv["hotbar"] = fit_hotbar(sv); store(sv)
+    st = player_state(); st["eaten"] += heal; st["health"] = min(MAX_HP, st["health"] + heal)
+    tmp = STATE.with_suffix(".tmp2"); tmp.write_text(json.dumps(st)); tmp.replace(STATE)
+    print(f"           [eat] {name} +{heal} -> health {st['health']:.0f}, {o[name]} left", flush=True)
+    return 200, character_profile()
+
 def character_profile():
-    return env({"totalExperience": 125000, "level": PLAYER_LEVEL,
+    hp = player_state()["health"]
+    return env({"health": int(round(hp)), "healthPercentage": hp / MAX_HP,      # a 0-1 fraction: the bar code multiplies it by the maximum health (02e12c60)
+                "totalExperience": 125000, "level": PLAYER_LEVEL,
                 "currentLevelExperience": 1250, "experienceRemaining": 2500})
 
 def handle(method, path, body_text):
@@ -231,6 +257,10 @@ def handle(method, path, body_text):
     if r:
         print(f"           [buildplates] {method} {path}", flush=True)
         return r
+    m = CONSUME_RE.match(path)
+    if m and method == "POST":
+        print(f"           [eat] body={(body_text or '')[:200]}", flush=True)
+        return consume(m.group(1))
     if method == "GET" and PROFILE_RE.match(path):
         return 200, character_profile()
     if method == "GET" and path == "/api/v1.1/player/utilityBlocks":

@@ -119,7 +119,7 @@ lit_redstone_lamp 124 0.3 G redstone_lamp 0
 dropper 125 3.5 S = 2
 activator_rail 126 0.7 S = 0
 emerald_ore 129 3 S emerald 6
-ender_chest 130 22.5 S obsidian*8 6
+ender_chest 130 22.5 S obsidian*8 2
 tripwire_hook 131 0 P = 0
 emerald_block 133 5 S = 2
 spruce_stairs 134 2 W = 0
@@ -222,7 +222,7 @@ VARIANTS = {
     "tallgrass": [1, 2], "coal": [0, 1], "dye": _r(20), "fish": _r(4), "golden_apple": [0, 1], "boat": _r(6), "anvil": [0], "fence": _r(6),
 }
 # meta bits that are NOT part of the item (orientation / top-half / age): drop aux = meta & mask
-MASK = {"log": 3, "log2": 3, "leaves": 3, "leaves2": 1, "stone_slab": 7, "wooden_slab": 7, "stone_slab2": 7, "double_plant": 7, "anvil": 0, "quartz_block": 7,
+MASK = {"log": 3, "log2": 3, "leaves": 3, "leaves2": 1, "stone_slab": 7, "wooden_slab": 7, "stone_slab2": 7, "double_plant": 7, "anvil": 0, "quartz_block": 3,
         "sapling": 7, "stone": 7, "planks": 7, "dirt": 1}
 
 # ---------------------------------------------------------------- non-block items (Bedrock 1.14 names; items_client.json + recipes of the APK)
@@ -247,6 +247,11 @@ FOOD = ["apple", "golden_apple", "bread", "porkchop", "cooked_porkchop", "beef",
         "rabbit", "cooked_rabbit", "fish", "cooked_fish", "salmon", "cooked_salmon", "clownfish", "pufferfish", "carrot", "potato", "baked_potato",
         "poisonous_potato", "golden_carrot", "beetroot", "beetroot_soup", "mushroom_stew", "rabbit_stew", "cookie", "pumpkin_pie", "melon", "speckled_melon",
         "rotten_flesh", "dried_kelp", "sweet_berries", "spider_eye", "chorus_fruit", "cake"]
+# health a food gives (vanilla food points; Earth has one bar for health and hunger). Not listed = 1
+FOOD_HEAL = {"apple": 4, "golden_apple": 20, "bread": 5, "porkchop": 3, "cooked_porkchop": 8, "beef": 3, "cooked_beef": 8, "chicken": 2, "cooked_chicken": 6, "muttonraw": 2,
+             "muttoncooked": 6, "rabbit": 3, "cooked_rabbit": 5, "fish": 2, "cooked_fish": 5, "salmon": 2, "cooked_salmon": 6, "carrot": 3, "baked_potato": 5, "poisonous_potato": 2,
+             "golden_carrot": 6, "beetroot_soup": 6, "mushroom_stew": 6, "rabbit_stew": 10, "cookie": 2, "pumpkin_pie": 8, "melon": 2, "rotten_flesh": 4, "sweet_berries": 2,
+             "spider_eye": 2, "chorus_fruit": 4, "cake": 2}
 NATURE_ITEMS = ["wheat_seeds", "pumpkin_seeds", "melon_seeds", "beetroot_seeds", "nether_wart", "wheat", "kelp", "bamboo", "chorus_fruit_popped", "egg"]
 MATERIALS = ["stick", "coal", "diamond", "iron_ingot", "gold_ingot", "emerald", "string", "feather", "gunpowder", "flint", "bone", "clay_ball", "brick", "netherbrick",
              "quartz", "paper", "book", "leather", "slime_ball", "sugar", "glowstone_dust", "redstone", "blaze_rod", "blaze_powder", "ghast_tear", "magma_cream",
@@ -278,6 +283,8 @@ if FULL:
     for _n in NATURE_ITEMS: _add(_n, 0, "Item", "Nature")
     for _n in MATERIALS:
         for _aux in VARIANTS.get(_n, [0]): _add(_n, _aux, "Item", "Items")
+    import mobs as _mobs                                        # 22 Dec: mobs are items too: "spawn_egg" with aux = mob number (icons textures/ui/items/spawn_egg_<aux>.png)
+    for _aux in _mobs.D: _add("spawn_egg", _aux, "Item", "Mobs", 383)
 # furnace and crafting table keep their special "utility" uuids (see gen_inventory.item_id / game_state)
 ALL_KEYS = list(ITEMS)
 
@@ -294,13 +301,38 @@ PLANTS = {i for i, b in BLOCK.items() if b["kind"] == "P" and b["hard"] == 0}
 
 def _item_ok(k): return k in ITEMS
 
+# vanilla random amounts: legacy id -> (min, max)
+RANDOM_COUNT = {21: (4, 8), 73: (4, 5), 74: (4, 5), 89: (2, 4), 103: (3, 7), 169: (2, 3)}
+
+def _plant_drop(bid, meta, tool):
+    """leaves / tall grass / dead bush: chance drops, shears keep the block. -> (item key, count) or None"""
+    name = BLOCK[bid]["name"]
+    if tool == "shears":
+        k = key(name, meta & MASK.get(name, 15))
+        if k in ITEMS: return (k, 1)
+    r = random.random()
+    if bid in (18, 161):
+        wood = (meta & MASK[name]) + (4 if bid == 161 else 0)          # 0 oak 1 spruce 2 birch 3 jungle 4 acacia 5 dark oak
+        apple = 0.005 if wood in (0, 5) else 0.0
+        sapling = 0.025 if wood == 3 else 0.05
+        if r < apple: return ("apple", 1)
+        if r < apple + sapling: return (key("sapling", wood), 1)
+        if r < apple + sapling + 0.02: return ("stick", random.randint(1, 2))
+        return None
+    if bid == 31: return ("wheat_seeds", 1) if r < 0.125 else None
+    n = random.randint(0, 2)                                            # dead bush
+    return ("stick", n) if n else None
+
 def drop_for(bid, meta, tool, tier):
     """-> (item key, count) or None.  tool = 'pickaxe'|'axe'|'shovel'|'shears'|None, tier = harvest tier number of the held tool."""
     b = BLOCK.get(bid)
+    if bid in (18, 161, 31, 32): return _plant_drop(bid, meta, tool)
     if not b or b["drop"] == "-": return None
     if b["tier"] and (tool != "pickaxe" or tier < b["tier"]): return None          # stone-like blocks that need a pickaxe of at least that tier to drop anything
     d = b["drop"]; cnt = 1
     if "*" in d: d, c = d.split("*"); cnt = int(c)
+    if bid in RANDOM_COUNT: cnt = random.randint(*RANDOM_COUNT[bid])
+    if bid == 1 and meta & 7: d = "="                                   # only plain stone turns into cobblestone; granite, diorite, andesite drop themselves
     if d == "=": nm = b["name"]; aux = meta & MASK.get(nm, 15)
     elif d.startswith("@"): nm = d[1:]; aux = meta & MASK.get(nm, 15)
     else: nm, aux = split(d)

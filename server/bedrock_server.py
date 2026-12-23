@@ -109,7 +109,8 @@ def checksum(counter, payload):
 
 # ---------- Bedrock layer ----------
 PKT_NAMES = {0x01: "Login", 0x02: "PlayStatus", 0x03: "ServerToClientHandshake", 0x04: "ClientToServerHandshake",
-             0x05: "Disconnect", 0x06: "ResourcePacksInfo", 0x07: "ResourcePackStack", 0x08: "ResourcePackClientResponse",
+             0x86: "GenoaDisconnect", 0x92: "GenoaDisconnectRequest", 0x93: "GenoaDisconnectStart", 0x0f: "AddItemActor", 0x1b: "ActorEvent",
+            0x05: "Disconnect", 0x06: "ResourcePacksInfo", 0x07: "ResourcePackStack", 0x08: "ResourcePackClientResponse",
              0x09: "Text", 0x0a: "SetTime", 0x0b: "StartGame"}
 try:
     _pj = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Recompiled", "data", "packets.json")))
@@ -118,7 +119,7 @@ except Exception as _e:
     pass
 def send_game(*packets):
     body = b"".join(wr_varint(len(p)) + p for p in packets)
-    for p in packets: log(f"  >> send packet 0x{p[0]:02x} {PKT_NAMES.get(p[0],'?')} len={len(p)} {hx(p, 40)}")
+    for p in (q for q in packets if q[0] != 0x12): log(f"  >> send packet 0x{p[0]:02x} {PKT_NAMES.get(p[0],'?')} len={len(p)} {hx(p, 40)}")
     comp = zlib.compress(body)
     if enc["on"]:
         comp = enc["enc"].update(comp + checksum(enc["sendctr"], comp)); enc["sendctr"] += 1
@@ -129,7 +130,7 @@ def pk_play_status(status): return b"\x02" + struct.pack(">i", status)
 # ---------- hotbar for the client (10 Dec): GenoaInventoryData (128) is a two-way packet; the client sends it when the inventory closes,
 # and its reader (026eefa4) is what a real game server would use to hand the player's hotbar over. Same JSON shape the client sends. ----------
 SEND_INV = os.environ.get("BEDROCK_SEND_INV", "1") != "0"
-CAT_LOC = {"Construction": ("inventory.category.construction", 2), "Items": ("inventory.category.items", 5)}
+CAT_LOC = {c: ("inventory.category." + c.lower(), n) for c, n in (("Mobs", 1), ("Construction", 2), ("Nature", 3), ("Equipment", 4), ("Items", 5))}   # order of the client's own list (ghidra 0x10973f8..): All 0, Mobs, ..., Invalid 6
 def pk_genoa_inventory():
     here = os.path.dirname(os.path.abspath(__file__))
     sv = json.load(open(os.path.join(here, "player_save.json"), encoding="utf-8"))
@@ -462,6 +463,407 @@ def gpk_send(p, what):
         send_reliable(b"\xfe" + c)
     except Exception as e: log(f"   gpk send failed: {e!r}")
 
+# ---------- 13 Dec EXPERIMENT: item animation particles (the item swinging in the screenshots of the real game) ----------
+# client packets found in libgenoa: 0x87 GenoaItemParticlePacket = int32 itemId, int32 aux, float x,y,z, uvarint64 actorId
+#                                   0x88 GenoaThirdPersonItemParticlePacket = int32 itemId, int32 aux, float x6 (two vec3), uvarint64 actorId
+# BEDROCK_ITEMFX = 87 | 88 | both | (empty = off). Sent on every swing (Animate 0x2c). Opt-in, nothing changes when unset.
+ITEMFX = os.environ.get("BEDROCK_ITEMFX", "")
+ITEMFX_ITEM = int(os.environ.get("BEDROCK_ITEMFX_ITEM", "0"))       # 0 = use the last hotbar item the client selected
+ITEMFX_A = [float(v) for v in os.environ.get("BEDROCK_ITEMFX_A", "0.5,5.5,0.5").split(",")]
+ITEMFX_B = [float(v) for v in os.environ.get("BEDROCK_ITEMFX_B", "0,0,0").split(",")]
+ITEMFX_AUTO = os.environ.get("BEDROCK_ITEMFX_AUTO", "1") != "0"     # A = player position (from the last tap), B = the tapped block; 0 = use the fixed _A/_B triples
+ITEMFX_SWAP = os.environ.get("BEDROCK_ITEMFX_SWAP", "0") == "1"     # 1 = fly from the block to the player instead (if the swing plays backwards)
+ITEMFX_DROP = float(os.environ.get("BEDROCK_ITEMFX_DROP", "0.3"))   # start this far below the player's eye position
+ITEMFX_ARC_A = [float(v) for v in os.environ.get("BEDROCK_ITEMFX_ARC_A", "0.6,0.5,-0.15").split(",")]   # forward, right, up from the camera: where the swing starts (low left)
+ITEMFX_ARC_B = [float(v) for v in os.environ.get("BEDROCK_ITEMFX_ARC_B", "1.2,0.5,-0.15").split(",")]     # where it ends (forward, near the centre)
+ITEMFX_TARGET = os.environ.get("BEDROCK_ITEMFX_TARGET", "0") == "1"                                       # 1 = the old long flight to the tapped block
+ITEMFX_ACTOR = int(os.environ.get("BEDROCK_ITEMFX_ACTOR", "1"))
+PLAYER = {"pos": None, "pitch": 0.0, "yaw": 0.0}
+def track_move(pkt):
+    try:
+        _, i = rd_varint(pkt, 1)
+        x, y, z, pitch, yaw, _h = struct.unpack_from("<6f", pkt, i)
+        if abs(x) < 5000 and abs(y) < 5000 and abs(z) < 5000: PLAYER["pos"] = (x, y, z); PLAYER["t"] = time.time(); PLAYER["pitch"] = pitch; PLAYER["yaw"] = yaw
+        spin_note_move()
+    except Exception: pass
+def cam_basis():
+    """forward / right / up unit vectors from the last MovePlayer (Bedrock convention: yaw 0 looks +z, pitch positive looks down)"""
+    yaw = math.radians(PLAYER["yaw"]); pit = math.radians(PLAYER["pitch"])
+    fwd = (-math.sin(yaw) * math.cos(pit), -math.sin(pit), math.cos(yaw) * math.cos(pit))
+    right = (-math.cos(yaw), 0.0, -math.sin(yaw))
+    up = (right[1] * fwd[2] - right[2] * fwd[1], right[2] * fwd[0] - right[0] * fwd[2], right[0] * fwd[1] - right[1] * fwd[0])
+    return fwd, right, up
+def cam_point(f, r, u):
+    p = PLAYER["pos"]; fwd, right, up = cam_basis()
+    return [p[k] + fwd[k] * f + right[k] * r + up[k] * u for k in range(3)]
+ITEMFX_HAND = [float(v) for v in os.environ.get("BEDROCK_ITEMFX_HAND", "0.6,-0.25,-0.25").split(",")]   # forward, right, up from the camera for the first-person item (0x87)
+ITEMFX_FLY = [float(v) for v in os.environ.get("BEDROCK_ITEMFX_FLY", "0.5,-0.2,-0.3").split(",")]       # same for the start of the 0x88 flight
+ITEMFX_VARIANTS = [("87", False, "1: 0x87 only"), ("88", False, "2: 0x88 only, A -> B (near/high -> far/low)"), ("88", True, "3: 0x88 only, SWAPPED (far/low -> near/high)"), ("both", True, "4: both, 0x88 swapped")]
+fx = {"n": 0, "last": 0.0, "var": None}
+# ---- calibration sweep (BEDROCK_ITEMFX=calib): every tap = one step, numbered in the console ----
+# cycle of 7 taps: taps 1-6 slide the swing sideways (right offset -0.2 .. +0.8, step 0.2), tap 7 rotates the swing direction by 30 degrees (yaw), then the next cycle slides again.
+# when the yaw has gone round once (12 rotations) the pitch goes +30 and it starts over. The swing is a short line (A -> B, length ITEMFX_CALIB_LEN) through the centre point
+# camera + (ITEMFX_CALIB_F forward, r right, ITEMFX_CALIB_U up), pointing in direction d = camera forward rotated by yaw/pitch (yaw turns it towards the camera's right).
+calib = {"n": 0, "yaw": 0, "pitch": 0}
+ITEMFX_CALIB_F = float(os.environ.get("BEDROCK_CALIB_F", "0.9"))
+ITEMFX_CALIB_U = float(os.environ.get("BEDROCK_CALIB_U", "-0.15"))
+ITEMFX_CALIB_LEN = float(os.environ.get("BEDROCK_CALIB_LEN", "0.6"))
+def itemfx_calib(iid):
+    if not PLAYER["pos"]: log("   CALIB: no MovePlayer received yet"); return
+    n = calib["n"]; k = n % 7; calib["n"] += 1
+    if k < 6: r = -0.2 + 0.2 * k; kind = "SLIDE"
+    else:
+        calib["yaw"] = (calib["yaw"] + 30) % 360; r = 0.4; kind = "ROTATE"
+        if calib["yaw"] == 0: calib["pitch"] = (calib["pitch"] + 30) % 120
+    y = math.radians(calib["yaw"]); pt = math.radians(calib["pitch"])
+    d = (math.cos(pt) * math.cos(y), math.cos(pt) * math.sin(y), math.sin(pt))        # (forward, right, up) components
+    C = (ITEMFX_CALIB_F, r, ITEMFX_CALIB_U); h = ITEMFX_CALIB_LEN / 2
+    A = cam_point(C[0] - d[0] * h, C[1] - d[1] * h, C[2] - d[2] * h); B = cam_point(C[0] + d[0] * h, C[1] + d[1] * h, C[2] + d[2] * h)
+    if ITEMFX_SWAP: A, B = B, A
+    log(f"   ######## CALIB TAP #{n + 1}  [{kind}]  right={r:+.1f}  yaw={calib['yaw']}  pitch={calib['pitch']}  swap={ITEMFX_SWAP}  (cycle step {k + 1}/7) ########")
+    pkt = os.environ.get("BEDROCK_CALIB_PKT", "88")       # 88 = swing arc, 87 = single point (the centre of the sweep), both
+    try:
+        if pkt in ("88", "both"): gpk_send(wr_varint(0x88) + struct.pack("<ii", iid, 0) + struct.pack("<ffffff", *A, *B) + wr_varint(ITEMFX_ACTOR), f"CALIB #{n + 1} 0x88 item {iid}")
+        if pkt in ("87", "both"): gpk_send(wr_varint(0x87) + struct.pack("<ii", iid, 0) + struct.pack("<fff", *cam_point(*C)) + wr_varint(ITEMFX_ACTOR), f"CALIB #{n + 1} 0x87 item {iid}")
+    except Exception as e: log(f"   CALIB failed: {e!r}")
+# ---- matrix sweep (BEDROCK_ITEMFX=matrix): every tap = the next combination, listed once at the first tap and numbered in the console ----
+# axes: packet (0x87 | 0x88 | 0x88 swapped | both | both with 0x88 swapped)  x  position (P1 right/centre, P2 left/low)  x  actor id (1 = this player, 0 = none, 2 = another player)
+MX_PKTS = [("87", False), ("88", False), ("88", True), ("both", False), ("both", True)]
+MX_POS = {"P1 right (0.5)": ((0.6, 0.5, -0.15), (1.2, 0.5, -0.15)), "P2 left-low (-0.3)": ((0.6, -0.3, -0.3), (1.2, -0.3, -0.3))}
+MX_ACTORS = [1, 0, 2]
+MX_ALL = [(pk, sw, pn, ac) for pk, sw in MX_PKTS for pn in MX_POS for ac in MX_ACTORS]
+mx = {"n": 0}
+def itemfx_matrix(iid):
+    if not PLAYER["pos"]: log("   MATRIX: no MovePlayer received yet"); return
+    if mx["n"] == 0:
+        log("   ======== MATRIX COMBOS (one per tap, repeats after the last) ========")
+        for i, (pk, sw, pn, ac) in enumerate(MX_ALL): log(f"     #{i + 1:2d}: packet {pk}{' (0x88 swapped)' if sw else ''}  position {pn}  actor {ac}")
+    i = mx["n"] % len(MX_ALL); mx["n"] += 1
+    pk, sw, pn, ac = MX_ALL[i]; (a0, b0) = MX_POS[pn]
+    A = cam_point(*a0); B = cam_point(*b0); Cc = cam_point((a0[0] + b0[0]) / 2, (a0[1] + b0[1]) / 2, (a0[2] + b0[2]) / 2)
+    if sw: A, B = B, A
+    log(f"   ######## MATRIX TAP #{mx['n']} -> combo #{i + 1}/{len(MX_ALL)}: packet {pk}{' (0x88 swapped)' if sw else ''}, position {pn}, actor {ac} ########")
+    try:
+        if pk in ("87", "both"): gpk_send(wr_varint(0x87) + struct.pack("<ii", iid, 0) + struct.pack("<fff", *Cc) + wr_varint(ac), f"MATRIX #{i + 1} 0x87")
+        if pk in ("88", "both"): gpk_send(wr_varint(0x88) + struct.pack("<ii", iid, 0) + struct.pack("<ffffff", *A, *B) + wr_varint(ac), f"MATRIX #{i + 1} 0x88")
+    except Exception as e: log(f"   MATRIX failed: {e!r}")
+# ---- matrix2 (BEDROCK_ITEMFX=matrix2): isolates the particle's OWN animation. 0x88 with start == end (no movement from us) shows what the effect does by itself;
+# 0x87 alone at several points shows how that packet reacts to position. Points are (forward, right, up) from the camera. Actor id 1 everywhere.
+M2 = [
+ ("88 static point right (0.9,0.5,-0.15)  [start==end]", None, ((0.9, 0.5, -0.15), (0.9, 0.5, -0.15), False)),
+ ("88 static point left-low (0.9,-0.3,-0.3)", None, ((0.9, -0.3, -0.3), (0.9, -0.3, -0.3), False)),
+ ("88 static point far (1.5,0.5,-0.15)", None, ((1.5, 0.5, -0.15), (1.5, 0.5, -0.15), False)),
+ ("88 long forward arc 0.6->1.8 right 0.5", None, ((0.6, 0.5, -0.15), (1.8, 0.5, -0.15), False)),
+ ("88 long forward arc SWAPPED 1.8->0.6", None, ((0.6, 0.5, -0.15), (1.8, 0.5, -0.15), True)),
+ ("87 alone near (0.6,0.5,-0.15)", (0.6, 0.5, -0.15), None),
+ ("87 alone (0.9,0.5,-0.15)", (0.9, 0.5, -0.15), None),
+ ("87 alone far (1.5,0.5,-0.15)", (1.5, 0.5, -0.15), None),
+ ("87 alone low (0.9,0.5,-0.5)", (0.9, 0.5, -0.5), None),
+ ("87 alone high (0.9,0.5,0.3)", (0.9, 0.5, 0.3), None),
+ ("87 alone centre (0.9,0.0,-0.15)", (0.9, 0.0, -0.15), None),
+ ("87 (0.9,0.5,-0.15) + 88 static same point", (0.9, 0.5, -0.15), ((0.9, 0.5, -0.15), (0.9, 0.5, -0.15), False)),
+ ("87 (0.9,0.5,-0.15) + 88 swapped forward arc (the good one)", (0.9, 0.5, -0.15), ((0.6, 0.5, -0.15), (1.2, 0.5, -0.15), True)),
+ ("87 (0.9,0.5,-0.15) + 88 static left-low (0.9,-0.3,-0.3)", (0.9, 0.5, -0.15), ((0.9, -0.3, -0.3), (0.9, -0.3, -0.3), False)),
+]
+m2 = {"n": 0}
+def itemfx_matrix2(iid):
+    if not PLAYER["pos"]: log("   MATRIX2: no MovePlayer received yet"); return
+    if m2["n"] == 0:
+        log("   ======== MATRIX2 COMBOS (one per tap, repeats after the last) ========")
+        for i, (lab, _a, _b) in enumerate(M2): log(f"     #{i + 1:2d}: {lab}")
+    i = m2["n"] % len(M2); m2["n"] += 1
+    lab, p87, p88 = M2[i]
+    log(f"   ######## MATRIX2 TAP #{m2['n']} -> combo #{i + 1}/{len(M2)}: {lab} ########")
+    try:
+        if p87: gpk_send(wr_varint(0x87) + struct.pack("<ii", iid, 0) + struct.pack("<fff", *cam_point(*p87)) + wr_varint(1), f"MATRIX2 #{i + 1} 0x87")
+        if p88:
+            A = cam_point(*p88[0]); B = cam_point(*p88[1])
+            if p88[2]: A, B = B, A
+            gpk_send(wr_varint(0x88) + struct.pack("<ii", iid, 0) + struct.pack("<ffffff", *A, *B) + wr_varint(1), f"MATRIX2 #{i + 1} 0x88")
+    except Exception as e: log(f"   MATRIX2 failed: {e!r}")
+# ---- dur (BEDROCK_ITEMFX=dur): the 0x87 "aux" field is the particle's DURATION in ticks (client: isDone = elapsed >= [+0x24], and ctor stores aux there).
+# We always sent aux 0 = the particle was born finished. Each swing sequence (0.8 s pause) tries the next combo: (duration ticks, start point). 0x87 only.
+DUR_COMBOS = [(d, st) for st in ("block", "hand", "low") for d in (8, 14, 20, 30, 45)]
+dur_fx = {"n": 0, "last": 0.0, "i": 0}
+def itemfx_dur(iid):
+    now = time.time()
+    if now - dur_fx["last"] > 0.8:
+        dur_fx["i"] = dur_fx["n"] % len(DUR_COMBOS); dur_fx["n"] += 1
+        log(f"   ######## DUR SEQUENCE #{dur_fx['n']} -> combo #{dur_fx['i'] + 1}/{len(DUR_COMBOS)}: aux(duration)={DUR_COMBOS[dur_fx['i']][0]} ticks, start={DUR_COMBOS[dur_fx['i']][1]} ########")
+        if dur_fx["n"] == 1:
+            for k, (d, st) in enumerate(DUR_COMBOS): log(f"     #{k + 1:2d}: duration {d} ticks, start {st}")
+    dur_fx["last"] = now
+    d, st = DUR_COMBOS[dur_fx["i"]]
+    if not PLAYER["pos"]: log("   DUR: no player position yet"); return
+    if st == "block" and HELD.get("tgt"): P = list(HELD["tgt"])
+    elif st == "low": P = cam_point(1.5, 0.0, -1.2)
+    else: P = cam_point(*ITEMFX_HAND)
+    try: gpk_send(wr_varint(0x87) + struct.pack("<ii", iid, d) + struct.pack("<fff", *P) + wr_varint(ITEMFX_ACTOR), f"DUR 0x87 item {iid} aux {d} start {st}")
+    except Exception as e: log(f"   DUR failed: {e!r}")
+
+# ---- side (BEDROCK_ITEMFX=side): 0x87 start point sweep along the camera's RIGHT axis, one effect per 1.6 s no matter how fast you tap (fixes the dur test sticking on one combo).
+# Each effect: forward 1.0, up 0.0, right = SIDE_LIST[n], duration 16 ticks. Log line + banner tell which number you are watching. The end point is fixed by the client (screen point 0.52,0.10).
+SIDE_LIST = [1.2, 0.9, 0.6, 0.3, 0.0, -0.3, -0.6, -0.9, -1.2]
+SIDE_TICKS = int(os.environ.get("BEDROCK_SIDE_TICKS", "16"))
+side_fx = {"n": 0, "last": 0.0}
+def itemfx_side(iid):
+    now = time.time()
+    if now - side_fx["last"] < 1.6 or not PLAYER["pos"]: return
+    side_fx["last"] = now
+    r = SIDE_LIST[side_fx["n"] % len(SIDE_LIST)]; side_fx["n"] += 1
+    P = cam_point(1.0, r, 0.0)
+    log(f"   ######## SIDE EFFECT #{side_fx['n']}: start {r:+.1f} to the camera's right (negative = left), forward 1.0, up 0, {SIDE_TICKS} ticks ########")
+    try: gpk_send(wr_varint(0x87) + struct.pack("<ii", iid, SIDE_TICKS) + struct.pack("<fff", *P) + wr_varint(ITEMFX_ACTOR), f"SIDE 0x87 item {iid} right {r:+.1f}")
+    except Exception as e: log(f"   SIDE failed: {e!r}")
+
+# ---- dir (BEDROCK_ITEMFX=dir): 0x88 flights along 12 directions in MY camera frame, one per 1.6 s. Finds which server-side direction looks like the real downward tool swing.
+DIR_LIST = [("AWAY from me (forward)", (1, 0, 0)), ("TOWARD me (back)", (-1, 0, 0)), ("to my RIGHT", (0, 1, 0)), ("to my LEFT", (0, -1, 0)), ("UP", (0, 0, 1)), ("DOWN", (0, 0, -1)),
+            ("right + down", (0, 1, -1)), ("left + down", (0, -1, -1)), ("forward + down", (1, 0, -1)), ("toward me + down", (-1, 0, -1)), ("right + forward", (1, 1, 0)), ("left + forward", (1, -1, 0))]
+DIR_C = [float(v) for v in os.environ.get("BEDROCK_DIR_C", "1.0,0.5,-0.1").split(",")]
+DIR_HALF = float(os.environ.get("BEDROCK_DIR_HALF", "0.5"))
+dir_fx = {"n": 0, "last": 0.0}
+def itemfx_dir(iid):
+    now = time.time()
+    if now - dir_fx["last"] < 1.6 or not PLAYER["pos"]: return
+    dir_fx["last"] = now
+    name, d = DIR_LIST[dir_fx["n"] % len(DIR_LIST)]; dir_fx["n"] += 1
+    L = (d[0] ** 2 + d[1] ** 2 + d[2] ** 2) ** 0.5
+    A = cam_point(*[DIR_C[k] - DIR_HALF * d[k] / L for k in range(3)]); B = cam_point(*[DIR_C[k] + DIR_HALF * d[k] / L for k in range(3)])
+    log(f"   ######## DIR #{dir_fx['n']}: 0x88 moves {name}  (camera frame fwd/right/up = {d}) ########")
+    try: gpk_send(wr_varint(0x88) + struct.pack("<ii", iid, 0) + struct.pack("<ffffff", *A, *B) + wr_varint(ITEMFX_ACTOR), f"DIR 0x88 item {iid} {name}")
+    except Exception as e: log(f"   DIR failed: {e!r}")
+
+# ---- blk (BEDROCK_ITEMFX=blk): build the 0x88 flight from the TAPPED BLOCK's coordinates and flip/rotate them (the "minus someplace" idea).
+# rel = block centre - camera (world axes x,y,z). Transform T(rel): id, -x, -z, -x-z (180 deg), rot +90 (x,z)->(-z,x), rot -90 (x,z)->(z,-x), also -y.
+# Two shapes per transform: LONG = hand -> block centre moved by T(rel); SHORT = hand -> 0.9 along T(rel). One effect per 1.6 s.
+def _blk_tf(k, r):
+    x, y, z = r
+    return [(x, y, z), (-x, y, z), (x, y, -z), (-x, y, -z), (-z, y, x), (z, y, -x), (x, -y, z)][k]
+BLK_NAMES = ["as is", "x negated (mirror left/right in world)", "z negated", "x and z negated (180 deg)", "rotated +90 deg", "rotated -90 deg", "y negated (up<->down)"]
+blk_fx = {"n": 0, "last": 0.0}
+def itemfx_blk(iid):
+    now = time.time()
+    if now - blk_fx["last"] < 1.6 or not PLAYER["pos"] or not HELD.get("tgt"): return
+    blk_fx["last"] = now
+    n = blk_fx["n"]; blk_fx["n"] += 1
+    k = (n // 2) % len(BLK_NAMES); short = n % 2 == 1
+    cam = cam_point(0.0, 0.0, 0.0); T = HELD["tgt"]; rel = [T[i] - cam[i] for i in range(3)]
+    tr = _blk_tf(k, rel); A = cam_point(0.6, 0.4, -0.15)
+    if short:
+        L = max(1e-6, (tr[0] ** 2 + tr[1] ** 2 + tr[2] ** 2) ** 0.5); B = [A[i] + 0.9 * tr[i] / L for i in range(3)]
+    else: B = [cam[i] + tr[i] for i in range(3)]
+    log(f"   ######## BLK #{n + 1}: block rel to camera=({rel[0]:.1f},{rel[1]:.1f},{rel[2]:.1f}) transform: {BLK_NAMES[k]}, {'SHORT 0.9' if short else 'LONG to block'} ########")
+    log(f"      A=({A[0]:.2f},{A[1]:.2f},{A[2]:.2f}) -> B=({B[0]:.2f},{B[1]:.2f},{B[2]:.2f})")
+    try: gpk_send(wr_varint(0x88) + struct.pack("<ii", iid, 0) + struct.pack("<ffffff", *A, *B) + wr_varint(ITEMFX_ACTOR), f"BLK 0x88 item {iid} {BLK_NAMES[k]} {'short' if short else 'long'}")
+    except Exception as e: log(f"   BLK failed: {e!r}")
+
+# ---- spin (BEDROCK_ITEMFX=spin): NO tapping needed. SPIN_DELAY seconds (default 20) after the first MovePlayer a thread sends one 0x88 swing every 0.6 s
+# whose direction rotates SPIN_DPS degrees per second (default 1), starting at 0. Plane (BEDROCK_SPIN_PLANE), in the camera frame (fwd, right, up):
+#   yaw  : d = (cos, sin, 0)  0=away from me, 90=to my right, 180=toward me       vert : d = (cos, 0, sin)  0=away, 90=UP, 180=toward me, 270=DOWN
+#   side : d = (0, cos, sin)  0=to my right, 90=UP, 180=to my left, 270=DOWN
+# The swing is a short line through SPIN_C (fwd,right,up), half length SPIN_HALF. The log prints the angle every second, say the time/angle when it looks right.
+SPIN_DELAY = float(os.environ.get("BEDROCK_SPIN_DELAY", "20")); SPIN_DPS = float(os.environ.get("BEDROCK_SPIN_DPS", "1"))
+SPIN_PLANE = os.environ.get("BEDROCK_SPIN_PLANE", "yaw"); SPIN_START = float(os.environ.get("BEDROCK_SPIN_START", "0"))
+SPIN_C = [float(v) for v in os.environ.get("BEDROCK_SPIN_C", "1.0,0.5,-0.1").split(",")]; SPIN_HALF = float(os.environ.get("BEDROCK_SPIN_HALF", "0.5"))
+spin_st = {"armed": False, "last_move": 0.0}
+def spin_note_move():
+    spin_st["last_move"] = time.time()
+    if ITEMFX == "spin" and not spin_st["armed"] and PLAYER["pos"]:
+        spin_st["armed"] = True
+        log(f"   SPIN armed: the rotating swing starts in {SPIN_DELAY:.0f}s (plane {SPIN_PLANE}, {SPIN_DPS} deg/s from {SPIN_START} deg). Put the plate down now.")
+        threading.Timer(SPIN_DELAY, lambda: threading.Thread(target=spin_loop, daemon=True).start()).start()
+def spin_loop():
+    iid = ITEMFX_ITEM or HELD.get("iid") or 278
+    t0 = time.time(); fails = 0; last_print = -1
+    log(f"   ######## SPIN START item {iid} ########")
+    while True:
+        time.sleep(0.6)
+        if time.time() - spin_st["last_move"] > 5: log("   SPIN stopped: no MovePlayer for 5 s (client gone?)"); spin_st["armed"] = False; return
+        t = time.time() - t0; ang = (SPIN_START + t * SPIN_DPS) % 360.0; a = math.radians(ang); c, sn = math.cos(a), math.sin(a)
+        d = {"yaw": (c, sn, 0.0), "vert": (c, 0.0, sn), "side": (0.0, c, sn)}.get(SPIN_PLANE, (c, sn, 0.0))
+        A = cam_point(*[SPIN_C[k] - SPIN_HALF * d[k] for k in range(3)]); B = cam_point(*[SPIN_C[k] + SPIN_HALF * d[k] for k in range(3)])
+        if int(t) != last_print: last_print = int(t); log(f"   SPIN t={t:6.1f}s  angle={ang:6.1f} deg  plane={SPIN_PLANE}  dir(fwd,right,up)=({d[0]:+.2f},{d[1]:+.2f},{d[2]:+.2f})")
+        try: gpk_send(wr_varint(0x88) + struct.pack("<ii", iid, 0) + struct.pack("<ffffff", *A, *B) + wr_varint(ITEMFX_ACTOR), f"SPIN 0x88 item {iid} angle {ang:.0f}"); fails = 0
+        except Exception as e:
+            fails += 1; log(f"   SPIN send failed: {e!r}")
+            if fails >= 5: spin_st["armed"] = False; return
+
+# ---- pkts (BEDROCK_ITEMFX=pkts): every OTHER packet that could drive a visible swing, one candidate per tap (min 1.6 s apart), numbered in the log. Player runtime id = 1.
+#  1 Animate(swing)        2 ActorEvent ARM_SWING(4)   3 both   4 Molang attack_time ramp 0->1 (0.5 s)   5 Molang is_attacking + attack_time ramp
+#  6 Molang isholdingitem + is_holding_right + raise_arms (static)   7 Animate(swing) on runtime id 2 (a made-up other player)   8 ActorEvent 4 on id 2
+def pk_animate(action, rid): return wr_varint(0x2c) + wr_varint_s(action) + wr_varint(rid)
+def pk_actor_event(rid, ev, data=0): return wr_varint(0x1b) + wr_varint(rid) + bytes([ev]) + wr_varint_s(data)
+def pk_molang(rid, pairs): return wr_varint(145) + wr_varint(rid) + wr_varint(len(pairs)) + b"".join(wr_string(k) + struct.pack("<f", v) for k, v in pairs)
+PKTS_NAMES = ["Animate(swing) runtime 1", "ActorEvent ARM_SWING runtime 1", "Animate + ActorEvent together", "Molang variable.attack_time ramp 0->1", "Molang is_attacking + attack_time ramp",
+              "Molang isholdingitem/is_holding_right/raise_arms = 1", "Animate(swing) runtime 2", "ActorEvent ARM_SWING runtime 2"]
+pk_fx = {"n": 0, "last": 0.0}
+def _molang_ramp(extra=None):
+    def go(i=1):
+        if i > 8: return
+        pairs = [("variable.attack_time", i / 8.0)] + (extra or [])
+        try: gpk_send(pk_molang(1, pairs), f"PKTS Molang attack_time={i / 8.0:.2f}")
+        except Exception as e: log(f"   PKTS molang failed: {e!r}")
+        threading.Timer(0.06, lambda: go(i + 1)).start()
+    go()
+def itemfx_pkts(iid):
+    now = time.time()
+    if now - pk_fx["last"] < 1.6: return
+    pk_fx["last"] = now
+    k = pk_fx["n"] % len(PKTS_NAMES); pk_fx["n"] += 1
+    log(f"   ######## PKTS #{pk_fx['n']} (candidate {k + 1}/{len(PKTS_NAMES)}): {PKTS_NAMES[k]} ########")
+    try:
+        if k == 0: send_game(pk_animate(1, 1))
+        elif k == 1: send_game(pk_actor_event(1, 4))
+        elif k == 2: send_game(pk_animate(1, 1), pk_actor_event(1, 4))
+        elif k == 3: _molang_ramp()
+        elif k == 4: gpk_send(pk_molang(1, [("variable.is_attacking", 1.0)]), "PKTS Molang is_attacking=1"); _molang_ramp([("variable.is_attacking", 1.0)])
+        elif k == 5: gpk_send(pk_molang(1, [("variable.isholdingitem", 1.0), ("variable.is_holding_right", 1.0), ("variable.raise_arms", 1.0)]), "PKTS Molang holding flags")
+        elif k == 6: send_game(pk_animate(1, 2))
+        elif k == 7: send_game(pk_actor_event(2, 4))
+    except Exception as e: log(f"   PKTS failed: {e!r}")
+
+# ---- mock (BEDROCK_ITEMFX=mock): two families, taps alternate between them (min 1.6 s apart).
+# Family 1 (the diagram): MOCK start point at the player's own depth + hand height, L blocks to one side -> flies to the REAL tapped block centre.
+# Family 2: start = player/hand pos -> a MOCK block = the real block shifted L blocks sideways (camera-right axis).
+# 12 combos = L {2,5,10} x side {left,right} x family {1,2}, interleaved 1,2,1,2...
+MOCK_COMBOS = [(fam, L, sd) for L in (2.0, 5.0, 10.0) for sd in (-1, 1) for fam in (1, 2)]
+mock_fx = {"n": 0, "last": 0.0}
+def itemfx_mock(iid):
+    now = time.time()
+    if now - mock_fx["last"] < 1.6 or not PLAYER["pos"] or not HELD.get("tgt"): return
+    mock_fx["last"] = now
+    fam, L, sd = MOCK_COMBOS[mock_fx["n"] % len(MOCK_COMBOS)]; mock_fx["n"] += 1
+    yaw = math.radians(PLAYER["yaw"]); rh = (-math.cos(yaw), 0.0, -math.sin(yaw))          # horizontal camera-right
+    cam = PLAYER["pos"]; T = HELD["tgt"]
+    hand = [cam[0], cam[1] - 0.15, cam[2]]
+    if fam == 1:
+        A = [hand[0] + sd * L * rh[0], hand[1], hand[2] + sd * L * rh[2]]; B = list(T)
+        what = f"FAM1 mock point {L:.0f} to my {'RIGHT' if sd > 0 else 'LEFT'} -> real block"
+    else:
+        A = hand; B = [T[0] + sd * L * rh[0], T[1], T[2] + sd * L * rh[2]]
+        what = f"FAM2 player pos -> mock block {L:.0f} to the {'RIGHT' if sd > 0 else 'LEFT'} of the real one"
+    log(f"   ######## MOCK #{mock_fx['n']}: {what} ########")
+    log(f"      A=({A[0]:.2f},{A[1]:.2f},{A[2]:.2f}) -> B=({B[0]:.2f},{B[1]:.2f},{B[2]:.2f})")
+    try: gpk_send(wr_varint(0x88) + struct.pack("<ii", iid, 0) + struct.pack("<ffffff", *A, *B) + wr_varint(ITEMFX_ACTOR), f"MOCK 0x88 item {iid} #{mock_fx['n']}")
+    except Exception as e: log(f"   MOCK failed: {e!r}")
+
+# ---- close (BEDROCK_ITEMFX=close): BOTH packets at close range, no block coordinates, all in MY camera frame (f=forward, r=right, u=up, in blocks).
+# 0x87: start point only (flies to its own fixed screen point, 16 ticks). 0x88: straight line A->B in 9 ticks. Interleaved 87,88,87,88... one per tap, min 1.6 s apart.
+CLOSE_87 = [("0x87 hand low-right", (0.6, 0.5, -0.3)), ("0x87 right", (1.0, 0.9, -0.2)), ("0x87 right high", (1.0, 0.6, 0.4)), ("0x87 far right", (2.0, 1.2, 0.0))]
+CLOSE_88 = [("0x88 straight DOWN on right", (1.0, 0.5, 0.3), (1.0, 0.5, -0.4)), ("0x88 straight UP on right", (1.0, 0.5, -0.4), (1.0, 0.5, 0.3)),
+            ("0x88 toward me + down", (1.4, 0.6, 0.2), (0.6, 0.4, -0.4)), ("0x88 far-right high -> centre low", (1.0, 0.9, 0.4), (1.0, 0.2, -0.3)),
+            ("0x88 away + down", (0.6, 0.5, 0.2), (1.4, 0.5, -0.3)), ("0x88 far-right straight down", (1.0, 0.9, 0.3), (1.0, 0.9, -0.4))]
+CLOSE_COMBOS = []
+for _i in range(max(len(CLOSE_87), len(CLOSE_88))):
+    if _i < len(CLOSE_87): CLOSE_COMBOS.append(CLOSE_87[_i])
+    if _i < len(CLOSE_88): CLOSE_COMBOS.append(CLOSE_88[_i])
+close_fx = {"n": 0, "last": 0.0}
+def itemfx_close(iid):
+    now = time.time()
+    if now - close_fx["last"] < 1.6 or not PLAYER["pos"]: return
+    close_fx["last"] = now
+    c = CLOSE_COMBOS[close_fx["n"] % len(CLOSE_COMBOS)]; close_fx["n"] += 1
+    if c[0].startswith("0x87"):
+        P = cam_point(*c[1])
+        log(f"   ######## CLOSE #{close_fx['n']}: {c[0]} start f/r/u={c[1]} ({SIDE_TICKS} ticks) ########")
+        body = wr_varint(0x87) + struct.pack("<ii", iid, SIDE_TICKS) + struct.pack("<fff", *P) + wr_varint(ITEMFX_ACTOR)
+    else:
+        A = cam_point(*c[1]); B = cam_point(*c[2])
+        log(f"   ######## CLOSE #{close_fx['n']}: {c[0]} A f/r/u={c[1]} -> B={c[2]} ########")
+        body = wr_varint(0x88) + struct.pack("<ii", iid, 0) + struct.pack("<ffffff", *A, *B) + wr_varint(ITEMFX_ACTOR)
+    try: gpk_send(body, f"CLOSE #{close_fx['n']} {c[0]}")
+    except Exception as e: log(f"   CLOSE failed: {e!r}")
+
+# ---- diag (BEDROCK_ITEMFX=diag): small diagonal 0x88 swings around the player, camera frame (f=forward, r=right, u=up), BOTH sides.
+# Start is a bit below shoulder height and out to the side, end is a little in front of the player and nearer the middle. Same shape is sent right side then left side (mirror) so they can be compared.
+DIAG_SHAPES = [("A low-back -> front-high", (0.3, 0.7, -0.7), (1.1, 0.3, -0.1)), ("B flatter", (0.4, 0.7, -0.5), (1.2, 0.2, -0.3)),
+               ("C steeper rise", (0.3, 0.8, -0.8), (0.9, 0.3, 0.2)), ("D reversed (front-high -> low-back)", (1.1, 0.3, -0.1), (0.3, 0.7, -0.7)),
+               ("E down-inward", (1.0, 0.9, 0.2), (1.0, 0.2, -0.5)), ("F compact", (0.6, 0.6, -0.5), (1.0, 0.3, -0.2))]
+DIAG_COMBOS = [(n, a, b, sd) for (n, a, b) in DIAG_SHAPES for sd in (1, -1)]
+diag_fx = {"n": 0, "last": 0.0}
+def itemfx_diag(iid):
+    now = time.time()
+    if now - diag_fx["last"] < 1.6 or not PLAYER["pos"]: return
+    diag_fx["last"] = now
+    n, a, b, sd = DIAG_COMBOS[diag_fx["n"] % len(DIAG_COMBOS)]; diag_fx["n"] += 1
+    fa = (a[0], a[1] * sd, a[2]); fb = (b[0], b[1] * sd, b[2])
+    A = cam_point(*fa); B = cam_point(*fb)
+    side = "RIGHT" if sd > 0 else "LEFT"
+    log(f"   ######## DIAG #{diag_fx['n']}: {n} on the {side}: A f/r/u={fa} -> B={fb} ########")
+    try: gpk_send(wr_varint(0x88) + struct.pack("<ii", iid, 0) + struct.pack("<ffffff", *A, *B) + wr_varint(ITEMFX_ACTOR), f"DIAG #{diag_fx['n']} {n} {side}")
+    except Exception as e: log(f"   DIAG failed: {e!r}")
+
+# ---- hand (BEDROCK_ITEMFX=hand): HELD-ITEM test. Hypothesis: the client draws the first-person item + swing only if the server told it what is in hand.
+# 1) when the client selects a hotbar slot (MobEquipment, window 0) we send the SAME MobEquipment back (server->client, format as in hud_reselect), once per 2 s.
+# 2) on every tap (min 1.6 s apart) we re-send MobEquipment, then 0.12 s later one swing variant: Animate / ActorEvent ARM_SWING / both / both + Molang attack_time ramp.
+HAND_NAMES = ["Animate(swing) rid 1", "ActorEvent ARM_SWING rid 1", "Animate + ActorEvent", "Animate + ActorEvent + Molang attack_time ramp"]
+hand_fx = {"n": 0, "last": 0.0, "echo": 0.0}
+def pk_mobequip(iid, slot, cnt=1): return b"\x1f" + wr_varint(1) + wr_varint(zz32(iid)) + wr_varint(zz32(cnt)) + b"\x00\x00\x00\x00" + bytes([slot, slot, 0])
+def hand_echo(iid, slot):
+    now = time.time()
+    if now - hand_fx["echo"] < 2.0: return
+    hand_fx["echo"] = now
+    log(f"   ######## HAND: echoing MobEquipment item {iid} slot {slot} back to the client ########")
+    try: send_game(pk_mobequip(iid, slot))
+    except Exception as e: log(f"   HAND echo failed: {e!r}")
+def itemfx_hand(iid):
+    now = time.time()
+    if now - hand_fx["last"] < 1.6: return
+    hand_fx["last"] = now
+    k = hand_fx["n"] % len(HAND_NAMES); hand_fx["n"] += 1
+    slot = HELD.get("slot") or 0
+    log(f"   ######## HAND #{hand_fx['n']}: MobEquipment({iid}) then {HAND_NAMES[k]} ########")
+    try: send_game(pk_mobequip(iid, slot))
+    except Exception as e: log(f"   HAND equip failed: {e!r}")
+    def go():
+        try:
+            if k == 0: send_game(pk_animate(1, 1))
+            elif k == 1: send_game(pk_actor_event(1, 4))
+            else: send_game(pk_animate(1, 1), pk_actor_event(1, 4))
+            if k == 3: _molang_ramp()
+        except Exception as e: log(f"   HAND swing failed: {e!r}")
+    threading.Timer(0.12, go).start()
+
+def itemfx_swing():
+    if not ITEMFX: return
+    iid = ITEMFX_ITEM or HELD.get("iid") or 0
+    if not iid: log("   ITEMFX: no held item id known yet (select a hotbar slot first)"); return
+    if ITEMFX == "calib": itemfx_calib(iid); return
+    if ITEMFX == "matrix": itemfx_matrix(iid); return
+    if ITEMFX == "matrix2": itemfx_matrix2(iid); return
+    if ITEMFX == "dur": itemfx_dur(iid); return
+    if ITEMFX == "side": itemfx_side(iid); return
+    if ITEMFX == "dir": itemfx_dir(iid); return
+    if ITEMFX == "blk": itemfx_blk(iid); return
+    if ITEMFX == "spin": return
+    if ITEMFX == "pkts": itemfx_pkts(iid); return
+    if ITEMFX == "close": itemfx_close(iid); return
+    if ITEMFX == "diag": itemfx_diag(iid); return
+    if ITEMFX == "hand": itemfx_hand(iid); return
+    if ITEMFX == "mock": itemfx_mock(iid); return
+    now = time.time()
+    if ITEMFX == "cycle":
+        if now - fx["last"] > 0.8:                     # a new swing sequence (pause of 0.8 s) -> next variant; a burst of hits keeps the same one
+            fx["var"] = ITEMFX_VARIANTS[fx["n"] % len(ITEMFX_VARIANTS)]; fx["n"] += 1
+            log(f"   ################ ITEMFX VARIANT {fx['var'][2]}  (sequence #{fx['n']}) ################")
+        mode, swap, _ = fx["var"]
+    else: mode, swap = ITEMFX, ITEMFX_SWAP
+    fx["last"] = now
+    A, B, H = list(ITEMFX_A), list(ITEMFX_B), list(ITEMFX_A)
+    if ITEMFX_AUTO and PLAYER["pos"]:
+        H = cam_point(*ITEMFX_HAND)
+        if ITEMFX_TARGET: A = cam_point(*ITEMFX_FLY); B = list(HELD["tgt"]) if HELD.get("tgt") else cam_point(3.0, 0.0, 0.0)     # old long flight to the block
+        else: A = cam_point(*ITEMFX_ARC_A); B = cam_point(*ITEMFX_ARC_B)                                                          # short swing arc right in front of the camera
+    if swap: A, B = B, A
+    log(f"   ITEMFX hand H=({H[0]:.2f},{H[1]:.2f},{H[2]:.2f}) flight A=({A[0]:.2f},{A[1]:.2f},{A[2]:.2f}) -> B=({B[0]:.2f},{B[1]:.2f},{B[2]:.2f}) swap={swap} mode={mode}")
+    try:
+        if mode in ("87", "both"):
+            gpk_send(wr_varint(0x87) + struct.pack("<ii", iid, 0) + struct.pack("<fff", *H) + wr_varint(ITEMFX_ACTOR), f"ItemParticle 0x87 item {iid}")
+        if mode in ("88", "both"):
+            gpk_send(wr_varint(0x88) + struct.pack("<ii", iid, 0) + struct.pack("<ffffff", *A, *B) + wr_varint(ITEMFX_ACTOR), f"ThirdPersonItemParticle 0x88 item {iid}")
+    except Exception as e: log(f"   ITEMFX failed: {e!r}")
+
+TRIM = os.environ.get("BEDROCK_TRIM", "1") != "0"      # chunks that lie completely outside the plate are sent empty
 def send_world(requested):
     r = max(1, min(requested, SERVER_RADIUS))
     log(f"   client asked chunk radius {requested}; answering {r}, sending {(2*r+1)**2} {KIND} chunks + PlayStatus(PlayerSpawn)")
@@ -469,7 +871,10 @@ def send_world(requested):
     if GPK_SETTINGS != "0": gpk_send(pk_gpk_settings(), "GameplaySettings 0x94")
     send_game(pk_chunk_publisher(0, 5, 0, r * 16))
     if TERRAIN and FLOOR:
-        chunks = [pk_full_chunk(cx, cz, WORLD.payload(cx, cz)) for cz in range(-r, r + 1) for cx in range(-r, r + 1)]
+        px, pz, ps = WORLD.plate or (-9999, -9999, 99999)
+        used = lambda cx, cz: not TRIM or (cx << 4) < px + ps and (cx << 4) + 16 > px and (cz << 4) < pz + ps and (cz << 4) + 16 > pz
+        chunks = [pk_full_chunk(cx, cz, WORLD.payload(cx, cz) if used(cx, cz) else empty_chunk_payload()) for cz in range(-r, r + 1) for cx in range(-r, r + 1)]
+        log(f"   {sum(used(cx, cz) for cz in range(-r, r + 1) for cx in range(-r, r + 1))} of {len(chunks)} chunks hold blocks, {sum(map(len, chunks)) // 1024} KB")
     else:
         payload = floor_chunk_payload() if FLOOR else empty_chunk_payload()
         chunks = [pk_full_chunk(cx, cz, payload) for cz in range(-r, r + 1) for cx in range(-r, r + 1)]
@@ -481,6 +886,8 @@ def send_world(requested):
             threading.Timer(SPAWN_DELAY, lambda: (log("   >> sending delayed PlayStatus(PlayerSpawn)"), send_game(pk_play_status(3)))).start()
         else:
             send_game(pk_play_status(3))      # 3 = player spawn
+            if HURT_ON: LIFE["on"] = True; send_game(pk_health())
+            if MOBS_ON and TERRAIN and WORLD.plate: MOBS.schedule()
             if CHANGE_DIM in DIMS and CHANGE_DIM != "overworld":
                 threading.Timer(CHANGE_DELAY, lambda: change_dimension(CHANGE_DIM)).start()
             if SEND_INV:
@@ -497,8 +904,150 @@ FACE_OFF = {0: (0, -1, 0), 1: (0, 1, 0), 2: (0, 0, -1), 3: (0, 0, 1), 4: (-1, 0,
 def zz_dec(v): return (v >> 1) ^ -(v & 1)
 RID_FILE = "logs/rid_map.json"
 rid_map = {}
-try: rid_map = json.load(open(RID_FILE))
+import itemdefs
+def rids_in_order(m):
+    """The game numbers its blocks in alphabetical order of their names, so a learned number that does not fit that order is wrong (23 Dec: 72 entries from the old layer test
+    held the number of the block tested BEFORE them; the anvil had the skull's and turned invisible). Keeps the longest run in order, the rest is learned again;
+    until then those blocks go out as a chunk."""
+    names = {55: "redstone_wire", 83: "reeds"}; e = []
+    for k, v in m.items():
+        b, a = map(int, k.split(":")); n = names.get(b) or itemdefs.BLOCK.get(b, {}).get("name")
+        if b and v and n: e.append((n, a, v[0], k))
+    e.sort(); n = len(e); best, prev = [1] * n, [-1] * n
+    for i in range(n):
+        for j in range(i):
+            if e[j][2] < e[i][2] and best[j] + 1 > best[i]: best[i], prev[i] = best[j] + 1, j
+    i, keep = max(range(n), key=best.__getitem__, default=-1), set()
+    while i >= 0: keep.add(e[i][3]); i = prev[i]
+    return {k: v for k, v in m.items() if k.startswith("0:") or k in keep}
+try: rid_map = rids_in_order(json.load(open(RID_FILE)))
 except Exception: pass
+
+# ---- buildplates (plates.py): the backend writes which plate was opened, it is loaded when the game logs in ----
+import plates
+import mobs
+MOBS_ON = os.environ.get("BEDROCK_MOBS", "1") != "0"
+mobs.META = os.environ.get("BEDROCK_MOB_META", "1") != "0"
+MOBS = mobs.Mobs(lambda *p: send_game(*p), log, lambda: WORLD, terrain.H,
+                 event=lambda eid, ev: pk_actor_event(eid, ev), drop=lambda name, n, pos: drop_item(name, n, pos),
+                 player=lambda: PLAYER["pos"] if time.time() - PLAYER.get("t", 0) < 1.5 else None,      # phone went quiet (paused, closed): nobody to attack
+                 hurt_player=lambda *a: hurt_player(*a), hold=lambda eid, iid: b"\x1f" + wr_varint(eid) + pk_item(iid, 0, 1) + b"\x00\x00\x00",      # MobEquipment: item in the mob's hand
+                 give=lambda key: give_item(key, 1), effect=lambda ev, x, y, z, data: pk_level_event(ev, x, y, z, data))
+# ---- doors, levers, redstone (interact.py) ----
+import interact
+def rs_apply(cells):
+    """several block changes at once: UpdateBlock where the runtime id is known, otherwise one chunk resend per chunk"""
+    chunks = set()
+    for (x, y, z), (bid, meta) in cells.items():
+        if not in_plate(x, y, z): continue
+        WORLD.set_block(x, y, z, bid, meta); rid = (rid_map.get(f"{bid}:{meta}") or [None])[0]
+        if FAST and rid: send_game(pk_update_block(x, y, z, rid))
+        else: chunks.add((x >> 4, z >> 4))
+    for cx, cz in chunks: resend_chunk(cx << 4, cz << 4)
+    log("   REDSTONE/USE " + ", ".join(f"{p}={b}:{m}" for p, (b, m) in list(cells.items())[:6]) + (f" and {len(cells) - 6} more" if len(cells) > 6 else ""))
+def rs_pop(p, bid): edit_block(*p, 0); give_item(interact.DROPS.get(bid) or itemdefs.BLOCK[bid]["name"], 1)
+RS = interact.Redstone(lambda x, y, z: (WORLD.get_block(x, y, z), get_meta(x, y, z)), rs_apply, rs_pop, log)
+
+# ---- chests (containers.py) ----
+import containers
+def chest_item(eid, name, n, x, y, z):
+    key, aux = itemdefs.split(name); iid = DROP_ITEM_IDS.get(key, itemdefs.BLOCK_ID.get(key))
+    return pk_add_item(eid, iid, aux, n, x, y, z) if iid is not None else None
+CHESTS = containers.Chests(lambda *p: send_game(*p), log, chest_item, mobs.pk_remove, lambda eid, x, y, z: mobs.pk_move(eid, x, y, z, 0.0),
+                           lambda name, n, cell: drop_item(name, n, cell), lambda n, x, y, z: send_game(mobs.pk_sound(n, x, y, z)))
+def store_stack(cell, bid):
+    """the whole stack in the selected hotbar slot goes into the chest"""
+    s = HELD.get("slot")
+    try:
+        import game_state
+        sv = json.load(open(SAVE_PATH, encoding="utf-8")); hb = sv.get("hotbar", []); h = hb[s] if s is not None and s < len(hb) else None
+        name = game_state.ID_ITEM.get(h["id"]) if h else None
+        if not name or h["count"] <= 0: return False
+        n = h["count"]
+        if not CHESTS.room(cell, bid, name, n): log("   chest is full -> nothing stored"); return True
+        o = game_state.owned(sv); o[name] = max(0, o.get(name, 0) - n); sv["owned"] = o; hb[s] = None; sv["hotbar"] = hb
+        CHESTS.put(cell, bid, name, n)      # into the chest first: a crash in between may double it, never lose it
+        tmp = SAVE_PATH + ".tmp"; json.dump(sv, open(tmp, "w", encoding="utf-8"), indent=1); os.replace(tmp, SAVE_PATH); send_game(pk_genoa_inventory()); return True
+    except Exception as e: log(f"   storing failed: {e!r}"); return True
+
+# ---- player health (22 Dec). Lives in the ordinary attribute minecraft:health (UpdateAttributes 0x1d, read 0337af4c: uvarint64 id | uvarint count |
+# each: f32 min, max, current, default, string name). GenoaPlayerHurt 0x90 (read 032c18e0, filled in by the game's own server code at 032bce8c):
+# varint attacker type | varint damage cause | f32 damage | f32 x y z of the attacker.
+HURT_ON = os.environ.get("BEDROCK_HURT", "1") != "0"
+MAX_HP = 20.0
+STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "player_state.json")
+LIFE = {"hp": MAX_HP, "hit": 0.0, "regen": 0.0, "out": None, "on": False, "eaten": 0.0, "poll": 0.0}      # on = the player is in the world
+def read_state():
+    """player_state.json: health, and eaten = total healing from food so far (the web backend adds to it when you eat)"""
+    try: d = json.load(open(STATE_PATH)); return float(d["health"]), float(d.get("eaten", 0))
+    except (OSError, ValueError, KeyError): return None
+def adopt_state():
+    d = read_state()
+    if d: LIFE["hp"] = min(MAX_HP, d[0]) if d[0] > 1 else MAX_HP; LIFE["eaten"] = d[1]
+adopt_state()
+def pk_health(): return b"\x1d" + wr_varint(1) + wr_varint(1) + struct.pack("<4f", 0.0, MAX_HP, LIFE["hp"], MAX_HP) + wr_string("minecraft:health")
+def set_health(hp):
+    LIFE["hp"] = max(1.0, min(MAX_HP, hp)); send_game(pk_health()); save_health()      # never 0: 0 health is not handled yet
+def save_health():
+    try:
+        with open(STATE_PATH + ".tmp", "w") as fh: json.dump({"health": LIFE["hp"], "eaten": LIFE["eaten"]}, fh)
+        os.replace(STATE_PATH + ".tmp", STATE_PATH)
+    except OSError as e: log(f"   health not saved: {e!r}")
+def end_knockout():
+    """left the plate while knocked out: the 4 s never finish, so save full health instead of the 1 health of the knockout"""
+    if LIFE["out"]: LIFE["out"] = None; LIFE["hp"] = MAX_HP; save_health(); log("   left while knocked out: saved with full health")
+DEATH_SCREEN = os.environ.get("BEDROCK_DEATH", "1") != "0"      # 0 health ends the visit with the game's own death screen (0x93 reason 2); BEDROCK_DEATH=0 = old 4 s knockout
+HEALTH_TEST = os.environ.get("BEDROCK_HEALTH_TEST") == "1"      # bar test: 20, 15, 10, 5 health, 4 s each, over and over; mobs cannot hurt you
+HTEST = {"next": 0.0, "i": 0}
+def health_test(now):
+    if now < HTEST["next"]: return
+    hp = (20, 15, 10, 5)[HTEST["i"] % 4]; HTEST["i"] += 1; HTEST["next"] = now + 4
+    log(f"   HEALTH TEST: bar should now show {hp} of 20"); LIFE["hp"] = float(hp); send_game(pk_health())      # not saved
+def hurt_player(kind, dmg, pos, cause):
+    now = time.time()
+    if HEALTH_TEST or not HURT_ON or LIFE["out"] or now - LIFE["hit"] < 0.5: return
+    LIFE["hit"] = now; left = LIFE["hp"] - dmg
+    log(f"   PLAYER hit for {dmg} by mob type {kind}, {max(left, 0):.0f} health left")
+    send_game(wr_varint(0x90) + wr_varint_s(kind) + wr_varint_s(cause) + struct.pack("<4f", dmg, *pos)); set_health(left)
+    if left <= 0 and DEATH_SCREEN: LIFE["out"] = now + 4; log("   PLAYER died -> death screen, back to the map"); start_leaving(2); return
+    if left <= 0: LIFE["out"] = now + 4; MOBS.calm = now + 20; log("   PLAYER knocked out: health comes back in 4 s, hostile mobs leave you alone for 20 s")
+def life_tick():
+    now = time.time()
+    if not LIFE["on"]: return
+    if HEALTH_TEST: return health_test(now)
+    if now - LIFE["poll"] > 0.5:
+        LIFE["poll"] = now; d = read_state()
+        if d and d[1] != LIFE["eaten"]:
+            heal = d[1] - LIFE["eaten"]; LIFE["eaten"] = d[1]; log(f"   PLAYER ate something: +{heal:.0f} health"); set_health(LIFE["hp"] + heal)
+            try: send_game(pk_genoa_inventory())
+            except Exception as e: log(f"   inventory not sent: {e!r}")
+    if LIFE["out"]:
+        if now >= LIFE["out"]: LIFE["out"] = None; set_health(MAX_HP)
+    elif LIFE["hp"] < MAX_HP and now - LIFE["hit"] > 10 and now >= LIFE["regen"]: LIFE["regen"] = now + 15; set_health(LIFE["hp"] + 1)   # slow; food is the real way to heal
+
+def load_plate():
+    global WORLD
+    LIFE["on"] = False; LIFE["out"] = None; LEAVE["at"] = None; adopt_state(); drops_flush()
+    if LAYERTEST or not TERRAIN: return
+    if WORLD.save_file: WORLD.flush_edits()
+    e = plates.active(); size = int(e["size"]); terrain.DIM = e["type"]
+    w = terrain.World(int(e["seed"]), (-(size // 2), -(size // 2), size), PLATE_Y, RULER, HM_FULL)
+    w.style = e.get("style", "mixed") if e.get("gen") == 2 and e["type"] == "overworld" else None
+    w.load_edits(plates.save_path(e)); WORLD = w
+    phys.clear(); falling.clear(); liq_q.clear(); liq_dirty.clear(); MOBS.open(e["type"], os.path.splitext(plates.save_path(e))[0] + ".mobs.json"); RS.load([(c, v[0]) for c, v in w.edits.items()])
+    CHESTS.load(os.path.splitext(plates.save_path(e))[0] + ".chests.json"); w.actors = containers.BLOCK_ACTOR
+    if w.style:                                                          # dungeon chests are filled once, the first time the plate is opened
+        import worldgen2
+        for cell in worldgen2.of(w).loot_cells():
+            if cell not in CHESTS.data and cell not in w.edits: CHESTS.data[cell] = worldgen2.loot(w.seed, cell); CHESTS.save(); log(f"   DUNGEON chest filled at {cell}")
+    log(f"   PLATE {e['key']}: {size}x{size} {e['type']} seed {e['seed']}, {len(w.edits)} saved block changes")
+
+def _autosave():
+    while True:
+        time.sleep(1)
+        try: WORLD.flush_edits()
+        except Exception as ex: log(f"   plate save failed: {ex!r}")
+threading.Thread(target=_autosave, daemon=True).start()
 
 def in_plate(x, y, z):
     pl = WORLD.plate
@@ -568,8 +1117,13 @@ def edit_block(x, y, z, bid, meta=0, physics=True, particles=True):
     if PARTICLES and particles and bid == 0 and old != 0:                      # any removal (break, plant losing its ground) shows the destroy particles
         orid = (rid_map.get(f"{old}:0") or [None])[0]
         if orid: send_game(pk_level_event(2001, x + 0.5, y + 0.5, z + 0.5, orid))              # PARTICLES_DESTROY_BLOCK
+    old_meta = get_meta(x, y, z)
     WORLD.set_block(x, y, z, bid, meta)
-    how = send_block(x, y, z, bid, meta)
+    how = send_block(x, y, z, bid, meta); RS.changed((x, y, z), bid)
+    if old in containers.ALL and bid != old: CHESTS.broken((x, y, z), old)
+    if old in interact.DOORS and bid == 0:                                     # the other half goes too
+        oy = y - 1 if old_meta & 8 else y + 1
+        if WORLD.get_block(x, oy, z) == old: WORLD.set_block(x, oy, z, 0, 0); send_block(x, oy, z, 0); RS.changed((x, oy, z), 0)
     log(f"   EDIT set ({x},{y},{z}) = legacy {bid}:{meta} via {how}")
     if physics: phys_schedule(x, y, z)
 
@@ -591,16 +1145,20 @@ def handle_equip(pkt):
     """MobEquipment: window 0 = a hotbar slot was selected, window 125 (0x7d) = the client's own pickup/interact/punch tool item (2258/2259/2261)"""
     try:
         _, i = rd_varint(pkt, 1); iid, i = rd_varint(pkt, i); iid = zz_dec(iid)
-        win = pkt[-1]
+        win = pkt[-1]; cnt = zz_dec(rd_varint(pkt, i)[0]) & 255 if iid else 0
         if win == 0x7d:
             log(f"   HUD tool item {iid} equipped ({ {2258: 'pickup', 2259: 'interact', 2261: 'punch'}.get(iid, '?') } mode)")
             if iid == 2259 and HUD_RESELECT and HELD["block"] and HELD["slot"] is not None:
                 threading.Timer(HUD_RESELECT_DELAY, hud_reselect).start()      # 13 Dec: put the highlight back on the held block slot
             return
+        if win == 0: HELD["iid"] = iid
+        eaten = (iid, cnt, pkt[-2]) if win == 0 else None        # iid 0, count 0 = that was the last one
+        if ITEMFX == "hand" and win == 0 and iid: hand_echo(iid, pkt[-2])
         if 0 < iid < 256 and iid != 58: HELD["block"] = iid; HELD["slot"] = pkt[-2]; log(f"   hotbar: selected block item {iid} -> will place legacy block {iid}")
         else:
             HELD["block"] = None; HELD["slot"] = pkt[-2]      # 11 Dec: a tool/food/empty slot is selected -> interact taps place nothing
             if iid: log(f"   hotbar: selected item {iid} (not a block) -> nothing to place")
+        if eaten: check_eaten(*eaten)
     except Exception as e: log(f"   cannot decode MobEquipment: {e!r}")
 
 def handle_tap(pkt):
@@ -608,6 +1166,9 @@ def handle_tap(pkt):
         i = 1
         t, i = rd_varint(pkt, i)                    # transaction type (2 = UseItem)
         n, i = rd_varint(pkt, i)                    # inventory action count
+        if t == 3: MOBS.actor_tap(pkt, i); return
+        if t == 4: return                            # item released (stopped chewing, let go of a bow)
+        if t == 1: return                            # empty "normal" transaction, nothing to do
         if t == 0: log(f"   inventory sync from client ({n} actions) - not a tap"); return    # type 0 = the client reporting its own hotbar changes
         for _k in range(n if t == 2 else 0):        # 13 Dec: a held BLOCK tap carries the client's own inventory change first: sourceType, windowId, slot, old item, new item
             _st, i = rd_varint(pkt, i); _w, i = rd_varint(pkt, i); _sl, i = rd_varint(pkt, i)
@@ -638,13 +1199,14 @@ def handle_tap(pkt):
             else: raise ValueError("held item stack not understood: " + hx(pkt[i:], 40))
             if 0 < held < 256 and held != 58: HELD["block"] = held        # a block item in the hotbar: remember it for placing (58 = crafting table crashes the client)
         if True:
-            fl = struct.unpack("<6f", pkt[i:i+24]); i += 24
+            fl = struct.unpack("<6f", pkt[i:i+24]); i += 24; HELD["high"] = fl[4] - math.floor(fl[4]) > 0.5
             rid, i = rd_varint(pkt, i)
             cur = WORLD.get_block(x, y, z)
             key = f"{cur}:{get_meta(x, y, z)}"
             if not LAYERTEST: rid_map.setdefault(key, [])
             if not (RIDTEST or LAYERTEST) and a == 0 and rid > 0 and rid not in rid_map[key]: rid_map[key].append(rid); json.dump(rid_map, open(RID_FILE, "w"))
             log(f"   TAP type={t} n={n} action={a} extra={extra} block=({x},{y},{z}) face={face} slot={slot} held={held} player=({fl[0]:.2f},{fl[1]:.2f},{fl[2]:.2f}) click=({fl[3]:.2f},{fl[4]:.2f},{fl[5]:.2f}) runtimeId={rid} (legacy block there: {cur})")
+            HELD["tgt"] = (x + 0.5, y + 0.5, z + 0.5)
             if t == 2 and a == 0: input_event({"t": time.time(), "x": x, "y": y, "z": z, "face": face, "cur": cur, "rid": rid, "held": held, "aux": held_aux})
             elif t == 2 and a == 2 and not LAYERTEST: do_break(x, y, z, held)
             return
@@ -658,11 +1220,12 @@ def handle_tap(pkt):
 # vanilla hardness (seconds-ish, multiplied below). Unknown ids use DEFAULT_HARD.
 HARD = {1: 1.5, 2: 0.6, 3: 0.5, 4: 2.0, 5: 2.0, 7: -1, 9: -1, 12: 0.5, 13: 0.6, 14: 3.0, 15: 3.0, 16: 3.0, 17: 2.0, 18: 0.2, 20: 0.3, 21: 3.0, 24: 0.8,
         31: 0.0, 37: 0.0, 38: 0.0, 41: 3.0, 42: 5.0, 45: 2.0, 49: 50.0, 56: 3.0, 57: 5.0, 73: 3.0, 79: 0.5, 82: 0.6, 87: 0.4, 133: 5.0, 152: 5.0, 173: 5.0, 22: 3.0}
+HARD.update({83: 0.0, 106: 0.2, 111: 0.0, 175: 0.0})
 NEEDS_TOOL = {1, 4, 14, 15, 16, 21, 22, 24, 41, 42, 45, 49, 56, 57, 73, 87, 133, 152, 173}     # stone-like: much slower without a pickaxe
 DEFAULT_HARD = 1.5
 BREAK_SCALE = float(os.environ.get("BEDROCK_BREAK_SCALE", "1.0"))   # 1.0 = vanilla by-hand times; lower = faster
 BREAK_MAX = float(os.environ.get("BEDROCK_BREAK_MAX", "12.0"))       # cap in seconds until tools exist
-PLANTS = {6, 31, 32, 37, 38, 39, 40}
+PLANTS = {6, 31, 32, 37, 38, 39, 40, 83, 175}
 FALLING = {12, 13}
 
 def break_seconds(bid, tool=None):
@@ -677,16 +1240,31 @@ brk = {"cur": None}
 
 CRACKS = os.environ.get("BEDROCK_CRACKS", "1") != "0"        # 0 = send no LevelEvent 3600/3601/3602 (sound A/B test)
 PARTICLES = os.environ.get("BEDROCK_PARTICLES", "1") != "0"  # 0 = send no LevelEvent 2001 destroy particles (sound A/B test)
+CRACK_MODE = os.environ.get("BEDROCK_CRACK_MODE", "staged")   # update = old behaviour (3602 sent with progress, the client reads it as a SPEED) | start_only = one 3600 with rate 65535/ticks, no 3602 (client animates itself)
 def crack_start(x, y, z, dur):
     if not CRACKS: return
     ticks = max(1, int(dur * 20))
+    log(f"   CRACK 3600 start ({x},{y},{z}) {dur:.2f}s = {ticks} ticks, rate data {65535 // ticks} mode={CRACK_MODE}")
     send_game(pk_level_event(3600, x + 0.5, y + 0.5, z + 0.5, 65535 // ticks))          # START_BLOCK_CRACKING
 def crack_progress(x, y, z, frac):
-    if not CRACKS: return
+    if not CRACKS or CRACK_MODE in ("start_only", "staged"): return
     send_game(pk_level_event(3602, x + 0.5, y + 0.5, z + 0.5, int(max(0.0, min(1.0, frac)) * 65535)))   # UPDATE_BLOCK_CRACKING: client only draws cracks from this
 def crack_stop(x, y, z):
     if not CRACKS: return
     send_game(pk_level_event(3601, x + 0.5, y + 0.5, z + 0.5, 0))                       # STOP_BLOCK_CRACKING
+
+def crack_rate(delta, secs):
+    """client crack speed data: progress per second = 20 * data / 65535 -> data that advances the crack by `delta` (0..1) over `secs`"""
+    return int(max(0, min(65535, 65535.0 * delta / (20.0 * max(0.05, secs)))))
+def crack_stage(pos, delta, secs, stamp):
+    """staged crack: advance one stage per hit, then freeze (rate 0) when no newer hit arrived after the expected gap"""
+    if not CRACKS: return
+    x, y, z = pos
+    if delta is not None: send_game(pk_level_event(3602, x + 0.5, y + 0.5, z + 0.5, crack_rate(delta, secs)))
+    def freeze():
+        if hit["pos"] == pos and hit["last"] == stamp:
+            send_game(pk_level_event(3602, x + 0.5, y + 0.5, z + 0.5, 0))
+    t = threading.Timer(secs, freeze); t.daemon = True; t.start()
 
 def start_break(ev):
     x, y, z = ev["x"], ev["y"], ev["z"]
@@ -912,8 +1490,9 @@ TOOL_OF = {270: ("pickaxe", 2), 274: ("pickaxe", 4), 257: ("pickaxe", 6), 278: (
 AXE_BLOCKS = {5, 17, 47, 53, 54, 58, 64, 72, 85, 96, 107, 134, 135, 136, 162, 163, 164, 183, 184, 185, 186, 187}
 SHOVEL_BLOCKS = {2, 3, 12, 13, 78, 80, 82, 88, 110, 198, 243}
 import itemdefs
-HIT_CAP = 0.6          # one hit never counts for more than this many seconds of progress (taps and held repeats both work)
-hit = {"pos": None, "prog": 0.0, "last": 0.0}
+HIT_CAP = float(os.environ.get("BEDROCK_HIT_CAP", "1.0"))   # one hit never counts for more than this many seconds of progress; the block reset below is at 1.0 s, so 1.0 = progress follows real time (was 0.6, which made blocks break slower than the crack animation)
+hit = {"pos": None, "prog": 0.0, "last": 0.0, "gap": 0.55}      # gap = running average of the seconds between two hits (swing cadence), used to time the crack animation
+FIRST_HIT_CREDIT = 0.35
 def hit_seconds(bid, held):
     h = HARD.get(bid, DEFAULT_HARD)
     if h < 0: return None
@@ -940,9 +1519,26 @@ if itemdefs.FULL:           # 13 Dec: hardness, tool rules, tool ids and drops o
     SHOVEL_BLOCKS.clear(); SHOVEL_BLOCKS.update(itemdefs.SHOVEL_BLOCKS)
     TOOL_OF.update(itemdefs.TOOL_IDS)
     FALLING.clear(); FALLING.update(itemdefs.FALLING)
-def give_drop(bid, held):
+# ---- DROPFX (22 Dec): the dropped item flies from the broken block to the player. Uses 0x88 (int32 itemId, int32 aux, vec3 from, vec3 to, actor id;
+# fixed 9-tick straight flight). The old 0x87 version crashed the client with a block id. BEDROCK_DROPFX=0 turns it off.
+DROPFX = os.environ.get("BEDROCK_DROPFX", "1") == "1"
+DROP_ITEM_IDS = {"reeds": 338, "muttonraw": 423, "rabbit": 411, "rabbit_hide": 415, "rotten_flesh": 367, "bone": 352, "arrow": 262, "gunpowder": 289, "string": 287, "spider_eye": 375,
+                 "slime_ball": 341, "salmon": 460, "fish": 349, "iron_ingot": 265, "sugar": 353, "porkchop": 319, "beef": 363, "chicken": 365, "feather": 288, "leather": 334, "apple": 260, "coal": 263, "diamond": 264, "stick": 280, "wheat_seeds": 295, "flint": 318, "redstone": 331, "snowball": 332,
+                 "clay_ball": 337, "book": 340, "glowstone_dust": 348, "dye": 351, "melon": 360, "emerald": 388, "quartz": 406, "prismarine_crystals": 422}
+DROPFX_DOWN = float(os.environ.get("BEDROCK_DROPFX_DOWN", "6"))   # blocks below the camera where the flight ends
+def dropfx(x, y, z, key):
+    if not DROPFX or not PLAYER["pos"]: return
+    name, aux = itemdefs.split(key)
+    iid = DROP_ITEM_IDS.get(name, itemdefs.BLOCK_ID.get(name))
+    if iid is None: log(f"   dropfx: no item id for {key}, no animation"); return
+    px, py, pz = PLAYER["pos"]
+    try: gpk_send(wr_varint(0x88) + struct.pack("<ii", iid, aux) + struct.pack("<ffffff", x + 0.5, y + 0.5, z + 0.5, px, py - DROPFX_DOWN, pz) + wr_varint(ITEMFX_ACTOR), f"DROPFX 0x88 {key} (id {iid}:{aux}) from ({x},{y},{z}) to ({px:.1f},{py - DROPFX_DOWN:.1f},{pz:.1f})")
+    except Exception as e: log(f"   dropfx failed: {e!r}")
+
+def give_drop(bid, held, pos=None):
     if not DROPS_ON: return
-    if itemdefs.FULL:
+    if bid in interact.DROPS: r = (interact.DROPS[bid], 1); name, cnt = r
+    elif itemdefs.FULL:
         tool, tier = TOOL_OF.get(held, (None, 0))
         r = itemdefs.drop_for(bid, LAST_META[0], tool, tier)
         if not r:
@@ -955,12 +1551,91 @@ def give_drop(bid, held):
         name, needs_pick = DROPS[bid]; cnt = 1
         tool, mult = TOOL_OF.get(held, (None, 0))
         if needs_pick and (tool != "pickaxe" or mult < needs_pick): log(f"   block {bid} needs a pickaxe of tier {needs_pick} or better -> no drop"); return
+    drop_item(name, cnt, pos)
+
+# ---- item drops you can see (22 Dec): a real item entity (AddItemActor 0x0f, read 0334e90c: varint64 id | uvarint64 id | item | vec3 pos | vec3 motion |
+# metadata | bool). It falls, waits, then flies to the player; it goes into the inventory when it arrives. BEDROCK_DROPMODE=fly = the old quick flight.
+DROPMODE = os.environ.get("BEDROCK_DROPMODE", "item")
+DROP_WAIT = float(os.environ.get("BEDROCK_DROP_WAIT", "0.8"))    # seconds it lies there
+DROP_FLY = float(os.environ.get("BEDROCK_DROP_FLY", "0.9"))      # seconds the flight takes
+drops, drop_id = {}, [900000]
+def pk_item(iid, aux, n): return wr_varint_s(iid) + wr_varint_s((aux << 8) | n) + b"\x00\x00" + wr_varint_s(0) + wr_varint_s(0)      # same layout the client sends in MobEquipment
+def pk_add_item(eid, iid, aux, n, x, y, z): return b"\x0f" + wr_varint64_s(eid) + wr_varint(eid) + pk_item(iid, aux, n) + struct.pack("<6f", x, y, z, 0, 0, 0) + wr_varint(0) + b"\x00"
+def drop_item(name, cnt, pos):
+    key, aux = itemdefs.split(name); iid = DROP_ITEM_IDS.get(key, itemdefs.BLOCK_ID.get(key))
+    if pos is None or iid is None or DROPMODE != "item" or not DROPFX or not PLAYER["pos"]:
+        if pos is not None: dropfx(*pos, name)
+        give_item(name, cnt); return
+    drop_id[0] += 1; eid = drop_id[0]; p = [pos[0] + 0.5, pos[1] + 0.3, pos[2] + 0.5]
+    drops[eid] = {"p": p, "vy": 0.0, "t": time.time(), "last": time.time(), "from": None, "item": (name, cnt)}
+    send_game(pk_add_item(eid, iid, aux, min(cnt, 64), *p))
+def drops_tick():
+    now = time.time(); out = []; done = []
+    for eid, d in list(drops.items()):
+        dt = now - d["last"]
+        if dt < 0.045: continue
+        d["last"] = now; p = d["p"]; age = now - d["t"]
+        if age < DROP_WAIT:
+            by = math.floor(p[1] - 0.02); below = WORLD.get_block(math.floor(p[0]), by, math.floor(p[2])) if WORLD.y0 <= by < terrain.H else 1
+            if below in mobs.SOFT | mobs.WATER:
+                d["vy"] = min(d["vy"] + 16 * dt, 12); p[1] -= d["vy"] * dt
+                by = math.floor(p[1] - 0.02)
+                if by < WORLD.y0 or WORLD.get_block(math.floor(p[0]), by, math.floor(p[2])) not in mobs.SOFT | mobs.WATER: p[1] = float(by + 1); d["vy"] = 0.0
+        else:
+            if d["from"] is None: d["from"] = tuple(p)
+            k = min(1.0, (age - DROP_WAIT) / DROP_FLY); k2 = k * k * (3 - 2 * k)          # slow start, slow end
+            to = PLAYER["pos"]; to = (to[0], to[1] - DROPFX_DOWN, to[2])
+            d["p"] = p = [a + (b - a) * k2 for a, b in zip(d["from"], to)]
+            if k >= 1: del drops[eid]; out.append(mobs.pk_remove(eid)); done.append(d["item"]); continue
+        out.append(mobs.pk_move(eid, *p, 0.0))
+    if out: send_game(*out)
+    for it in done: give_item(*it)
+def drops_flush():
+    """the player left: whatever was still lying around goes straight into the save"""
+    left = [d["item"] for d in drops.values()]; drops.clear()
+    for it in left: give_item(*it, tell=False)
+
+# ---- eating on a plate (22 Dec): the client sends ActorEvent 57 while it chews, then MobEquipment for the same slot with one item less. No web call.
+EAT = {"t": 0.0, "slot": None, "n": 0}
+def note_eating(pkt):
+    try:
+        _, i = rd_varint(pkt, 1)
+        if pkt[i] == 57: EAT["t"] = time.time()
+    except IndexError: pass
+def check_eaten(iid, count, slot):
+    was, EAT["slot"], EAT["n"] = (EAT["slot"], EAT["n"]), slot, count
+    if was[0] != slot or count != was[1] - 1 or time.time() - EAT["t"] > 1.5: return
     try:
         import game_state
-        sv = game_state.load(); o = game_state.owned(sv); o[name] = o.get(name, 0) + cnt; sv["owned"] = o
+        h = json.load(open(SAVE_PATH, encoding="utf-8")).get("hotbar", [])[slot]; key = game_state.ID_ITEM.get(h["id"], "") if h else ""
+    except (OSError, ValueError, IndexError): return
+    name = itemdefs.split(key)[0]
+    if name not in itemdefs.FOOD: return
+    heal = itemdefs.FOOD_HEAL.get(name, 1); log(f"   PLAYER ate {name}: +{heal} health"); consume_held()
+    if HURT_ON and not LIFE["out"]: set_health(LIFE["hp"] + heal)
+
+HB_SLOTS, HB_STACK = 7, 64
+def to_hotbar(sv, name, cnt):
+    """23 Dec: what you pick up goes to a hotbar stack of the same item with room, then to an empty slot, the rest to the backpack. Mobs never take an empty slot.
+    Only the hotbar list changes: "owned" already counts the hotbar too."""
+    import game_state
+    iid = game_state.ITEM_ID.get(name)
+    if not iid or "hotbar" not in sv: return 0
+    hb = game_state.fit_hotbar(sv); hb += [None] * (HB_SLOTS - len(hb)); left = cnt
+    top = 1 if name.endswith(("_sword", "_pickaxe", "_axe", "_shovel", "_hoe", "_helmet", "_chestplate", "_leggings", "_boots", "bow", "shears", "bucket", "flint_and_steel")) else HB_STACK
+    for h in hb:
+        if h and h["id"] == iid and left > 0: k = min(left, max(0, top - h["count"])); h["count"] += k; left -= k
+    for s in range(HB_SLOTS):
+        if left > 0 and not hb[s] and not name.startswith("spawn_egg"): k = min(left, top); hb[s] = {"count": k, "id": iid, "instanceId": None}; left -= k
+    sv["hotbar"] = hb; return cnt - left
+def give_item(name, cnt, tell=True):
+    try:
+        import game_state
+        sv = game_state.load(); o = game_state.owned(sv); o[name] = o.get(name, 0) + cnt; sv["owned"] = o; n_hb = to_hotbar(sv, name, cnt)
         tmp = SAVE_PATH + ".tmp"; json.dump(sv, open(tmp, "w", encoding="utf-8"), indent=1); os.replace(tmp, SAVE_PATH)
-        send_game(pk_genoa_inventory()); log(f"   DROP +{cnt} {name} (now {o[name]} in total)")
-    except Exception as e: log(f"   drop failed: {e!r}")
+        if tell: send_game(pk_genoa_inventory())
+        log(f"   DROP +{cnt} {name} (now {o[name]} in total, {n_hb} into the hotbar)"); return True
+    except Exception as e: log(f"   drop failed: {e!r}"); return False
 
 BREAK_MODE = os.environ.get("BEDROCK_BREAK_MODE", "server")   # client = the client counted the damage itself (catalog health/blockDamage) -> break on the first action=2; server = our own HIT timer
 taps_on = {"pos": None, "n": 0}
@@ -972,24 +1647,45 @@ def do_break(x, y, z, held=0):
         if HARD.get(cur, DEFAULT_HARD) < 0: log(f"   block {cur} cannot be broken"); return
         taps_on["n"] = taps_on["n"] + 1 if taps_on["pos"] == (x, y, z) else 1; taps_on["pos"] = (x, y, z)
         log(f"   CLIENT BREAK ({x},{y},{z}) block {cur} held={held}: break message #{taps_on['n']} for this block, swings so far {STATS['animate']}")
-        edit_block(x, y, z, 0); taps_on["pos"] = None; give_drop(cur, held); return
+        edit_block(x, y, z, 0); taps_on["pos"] = None; give_drop(cur, held, (x, y, z)); return
     return do_break_server(x, y, z, held)
+CRACK_IDLE = float(os.environ.get("BEDROCK_CRACK_IDLE", "1.0"))   # 13 Dec: no new hit for this long -> send 3601 so a single tap does not leave the crack running
+def arm_crack_idle(pos, stamp):
+    def fire():
+        if hit["pos"] == pos and hit["last"] == stamp:
+            log(f"   CRACK idle {CRACK_IDLE:.1f}s with no hit -> stop {pos}")
+            hit.update(pos=None, prog=0.0); crack_stop(*pos)
+    t = threading.Timer(CRACK_IDLE, fire); t.daemon = True; t.start()
 def do_break_server(x, y, z, held=0):
     cur = WORLD.get_block(x, y, z)
     if is_falling_cell(x, y, z): log("   falling block cannot be broken"); return
     if cur == 0 or y == WORLD.y0: log("   nothing to break (air or bedrock floor)"); return
     T = hit_seconds(cur, held)
     if T is None or not in_plate(x, y, z): log(f"   block {cur} at ({x},{y},{z}) cannot be broken"); return
-    now = time.time(); pos = (x, y, z)
+    now = time.time(); pos = (x, y, z); first_hit = False
     if hit["pos"] != pos or now - hit["last"] > 1.0:
+        first_hit = True
         if hit["pos"] and hit["pos"] != pos: crack_stop(*hit["pos"])
-        hit.update(pos=pos, prog=0.0, last=now); dt = 0.35; crack_start(x, y, z, T)
-    else: dt = min(now - hit["last"], HIT_CAP)
+        hit.update(pos=pos, prog=0.0, last=now); dt = FIRST_HIT_CREDIT
+        # the block can only break ON a hit, so time the crack to end on the hit that will break it: remaining seconds rounded up to whole swings
+        g = max(0.2, hit["gap"]); rem = max(0.0, T - FIRST_HIT_CREDIT); D = max(g, -(-rem // g) * g if rem > 0 else g)
+        log(f"   CRACK TIMING T={T:.2f}s remaining={rem:.2f}s swing gap~{g:.2f}s -> crack {D:.2f}s")
+        if CRACK_MODE == "staged":
+            g = max(0.15, hit["gap"]); send_game(pk_level_event(3600, x + 0.5, y + 0.5, z + 0.5, crack_rate(FIRST_HIT_CREDIT / T, g)))
+            log(f"   CRACK staged start: stage 1 = {FIRST_HIT_CREDIT / T * 100:.0f}% over {g:.2f}s")
+        else: crack_start(x, y, z, D)
+    else:
+        gap = now - hit["last"]; dt = min(gap, HIT_CAP); hit["gap"] = 0.7 * hit["gap"] + 0.3 * min(gap, 1.0)
     hit["last"] = now; hit["prog"] += dt / T
+    arm_crack_idle(pos, now)
+    if CRACK_MODE == "staged" and hit["prog"] < 1.0:
+        g = max(0.15, min(hit["gap"], 0.6))
+        if first_hit: crack_stage(pos, None, g, now)           # stage 1 was sent with the 3600 start, only schedule the freeze
+        else: crack_stage(pos, dt / T, g, now)
     if GPK_HIT: gpk_send(pk_gpk_hit(x, y, z), f"BlockHitNoDamage 0x95 ({x},{y},{z})")
     log(f"   HIT ({x},{y},{z}) block {cur} held={held} needs {T:.2f}s -> {min(hit['prog'], 1.0) * 100:.0f}%")
     if hit["prog"] >= 1.0:
-        hit.update(pos=None, prog=0.0); edit_block(x, y, z, 0); crack_stop(x, y, z); give_drop(cur, held)
+        hit.update(pos=None, prog=0.0); edit_block(x, y, z, 0); crack_stop(x, y, z); give_drop(cur, held, (x, y, z))
         if GPK_DESTROY: gpk_send(pk_gpk_destroy(x, y, z, cur), f"BlockDestroy 0x8d ({x},{y},{z})")
     else: crack_progress(x, y, z, hit["prog"])
 
@@ -1036,15 +1732,50 @@ def consume_held():
     except Exception as e: log(f"   consume failed: {e!r}")
     return True
 
+def held_mob(ev):
+    """mob number when the selected hotbar slot holds a mob, else None (looked up by slot, so it does not depend on the item id the client reports)"""
+    if ev.get("held") in mobs.HAND_TOOLS or HELD.get("slot") is None: return None
+    try:
+        import game_state
+        h = json.load(open(SAVE_PATH, encoding="utf-8")).get("hotbar", [])[HELD["slot"]]
+        name, aux = itemdefs.split(game_state.ID_ITEM.get(h["id"], "")) if h else ("", 0)
+        return aux if name == "spawn_egg" else None
+    except (OSError, ValueError, IndexError): return None
+def place_mob(aux, x, y, z, face):
+    dx, dy, dz = FACE_OFF.get(face, (0, 1, 0)); tx, ty, tz = x + dx, y + dy, z + dz
+    if not in_plate(tx, ty, tz): log("   outside the plate -> mob not placed"); return
+    if WORLD.get_block(tx, ty, tz) not in mobs.SOFT | mobs.WATER: log("   no room there -> mob not placed"); return
+    if consume_held(): MOBS.place(aux, tx, ty, tz)
+
+PLACE_ITEM = dict(interact.DOOR_ITEM, redstone=interact.WIRE)      # items that turn into another block
+def held_name(ev):
+    if ev.get("held") in mobs.HAND_TOOLS or HELD.get("slot") is None: return ""
+    try:
+        import game_state
+        h = json.load(open(SAVE_PATH, encoding="utf-8")).get("hotbar", [])[HELD["slot"]]
+        return game_state.ID_ITEM.get(h["id"], "") if h else ""
+    except (OSError, ValueError, IndexError): return ""
+def place_special(name, x, y, z, face):
+    """doors (two blocks) and redstone dust"""
+    dx, dy, dz = FACE_OFF.get(face, (0, 1, 0)); t = (x + dx, y + dy, z + dz); bid = PLACE_ITEM[name]; up = (t[0], t[1] + 1, t[2])
+    if not in_plate(*t) or WORLD.get_block(*t) not in REPLACEABLE or not RS.solid((t[0], t[1] - 1, t[2])): log(f"   no room or no ground for {name}"); return
+    if bid not in interact.DOORS:
+        if consume_held(): edit_block(*t, bid)
+        return
+    if not in_plate(*up) or WORLD.get_block(*up) not in REPLACEABLE: log("   no room for a door"); return
+    if consume_held(): d = (interact.heading(PLAYER.get("yaw") or 0.0) + 1) & 3; edit_block(*t, bid, d); edit_block(*up, bid, 8)
+
 def place_meta(bid, aux, face):
     """meta the placed block gets: the item's aux (wool colour, planks type...) plus the bits that depend on the clicked face"""
+    m = interact.place_meta(bid, aux, face, PLAYER.get("yaw") or 0.0, HELD.get("high", False), PLAYER.get("pitch") or 0.0)
+    if m is not None: return m
     if bid in (17, 162): return (aux & 3) | (0 if face in (0, 1) else (4 if face in (4, 5) else 8))        # logs: axis
     if bid in (44, 158, 182): return (aux & 7) | (8 if face == 0 else 0)                                   # slabs: top half when clicked from below
     if bid in (50, 75, 76): return {1: 5, 2: 4, 3: 3, 4: 2, 5: 1}.get(face, 5)                             # torches: 5 = on the floor, 1..4 = on a wall
     if bid == 65: return face if face >= 2 else 2                                                           # ladder: the wall it hangs on
     return aux
 
-REPLACEABLE = {0, 8, 9, 10, 11, 31, 32, 78}      # 13 Dec: a block can be placed INTO air, water, lava, tall grass, dead bush and snow layers (as in vanilla)
+REPLACEABLE = {0, 8, 9, 10, 11, 31, 32, 78, 106}      # 13 Dec: a block can be placed INTO air, water, lava, tall grass, dead bush and snow layers (as in vanilla)
 def do_place(x, y, z, face):
     dx, dy, dz = FACE_OFF.get(face, (0, 1, 0)); tx, ty, tz = x + dx, y + dy, z + dz
     if is_falling_cell(x, y, z): log("   clicked a falling block -> no placement"); return
@@ -1108,7 +1839,16 @@ def act(kind, ev):
     log(f"   INPUT {kind} on ({ev['x']},{ev['y']},{ev['z']}) face {ev['face']} -> {mode}")
     if mode == "place":
         hb = ev.get("held", 0)
-        if 0 < hb < 256 and hb != 58:
+        mob = held_mob(ev); nm = held_name(ev); cell = (ev["x"], ev["y"], ev["z"])
+        cb = WORLD.get_block(*cell)
+        if cb in containers.ALL:
+            tool = not nm or nm.split(":")[0] in itemdefs.TOOLS                      # tools and weapons open it, like the hand
+            if tool or not store_stack(cell, cb): CHESTS.tap(cell, cb)
+            resync_target(ev, "(chest used instead of placing)")
+        elif RS.use(cell): resync_target(ev, "(used the block instead of placing)")
+        elif nm in PLACE_ITEM: place_special(nm, *cell, ev["face"])
+        elif mob: place_mob(mob, ev["x"], ev["y"], ev["z"], ev["face"])
+        elif 0 < hb < 256 and hb != 58:
             HELD["block"] = hb; HELD["aux"] = ev.get("aux", 0); do_place(ev["x"], ev["y"], ev["z"], ev["face"])
             _dx, _dy, _dz = FACE_OFF.get(ev["face"], (0, 1, 0))
             if WORLD.get_block(ev["x"] + _dx, ev["y"] + _dy, ev["z"] + _dz) != hb: resync_target(ev, "(placement refused)")
@@ -1133,6 +1873,7 @@ def input_event(ev):
             act("hold", f)                                 # long press: fire once, as soon as it is recognised
 
 def tick_input(force=False):
+    leave_tick()
     c = brk["cur"]
     if c:
         if time.time() - c["last"] > CHAIN_GAP + 0.2: break_stop("finger lifted")
@@ -1140,6 +1881,10 @@ def tick_input(force=False):
         elif time.time() - c["prog"] >= 0.08:
             c["prog"] = time.time(); crack_progress(*c["pos"], (time.time() - c["start"]) / c["dur"])
     phys_run()
+    MOBS.tick(); life_tick()
+    if drops: drops_tick()
+    if CHESTS.open_now: CHESTS.tick()
+    if LIFE["on"]: RS.tick({(math.floor(m["x"]), math.floor(m["y"] + 0.01), math.floor(m["z"])) for m in MOBS.live.values()})
     b = inp["burst"]
     if not b: return
     if not force and time.time() - b[-1]["t"] < CHAIN_GAP + 0.02: return       # touch may still continue
@@ -1165,12 +1910,32 @@ def handle_player_action(pkt):
     except Exception as e:
         log(f"   cannot decode PlayerAction: {e!r} {hx(pkt, 48)}")
 
+# ---- leaving a plate (22 Dec). The client asks with GenoaDisconnectRequest 0x92 and shows "Cleaning up blocks..." until it is let go:
+# 0x93 GenoaDisconnectStart (byte reason) puts the player in the "disconnecting" state, then 0x86 GenoaDisconnect (read 03294198) finishes it
+# (view<DisconnectPacket, PlayerDisconnectingState> 02972140 needs both, in that order) and the client closes the connection itself.
+LEAVE = {"at": None}
+LEAVE_DELAY = float(os.environ.get("BEDROCK_LEAVE_DELAY", "0.7"))
+def pk_disconnect_start(reason=1): return wr_varint(0x93) + bytes([reason])          # 1 = the player chose to leave, 2 = died
+def pk_genoa_disconnect():
+    """session result, all empty: 7 optional stream versions (writer 03294830) | u32 rewards | map | u32 | list | list | u32 | list | i32 (client default 6) | bool"""
+    return wr_varint(0x86) + b"\0" * 7 + struct.pack("<I", 0) + b"\0" + struct.pack("<I", 0) + b"\0\0" + struct.pack("<I", 0) + b"\0" + struct.pack("<i", 6) + b"\0"
+def start_leaving(reason=1):
+    if LEAVE["at"]: return
+    log("   player wants to leave the plate -> saving and letting go" if reason == 1 else "   ending the visit: player died")
+    LEAVE["at"] = time.time() + LEAVE_DELAY; LIFE["on"] = False; end_knockout()
+    try: drops_flush(); MOBS.reset(); WORLD.flush_edits() if WORLD.save_file else None
+    except Exception as e: log(f"   save on leave failed: {e!r}")
+    send_game(pk_disconnect_start(reason))
+def leave_tick():
+    if LEAVE["at"] and time.time() >= LEAVE["at"]: LEAVE["at"] = None; send_game(pk_genoa_disconnect())
+
 def on_game_packet(pkt):
     pid = pkt[0]
     log(f"<< game packet 0x{pid:02x} {PKT_NAMES.get(pid,'?')} len={len(pkt)} {hx(pkt, 48)}")
     open(f"logs/bs_in_{int(time.time()*1000)}_{pid:02x}.bin", "wb").write(pkt)
     if pid == 0x01:
         proto = struct.unpack(">I", pkt[1:5])[0]; log(f"   LOGIN protocol={proto}")
+        load_plate()
         if ENCRYPT:
             hs = make_handshake_packet(pkt)
             send_game(hs)            # sent unencrypted; everything after is encrypted
@@ -1182,13 +1947,16 @@ def on_game_packet(pkt):
         send_game(pk_play_status(0), pk_resource_packs_info(), *([pk_resource_pack_stack()] if EARLY_STACK else []))
     elif pid == 0x1e: handle_tap(pkt)
     elif pid == 0x1f: handle_equip(pkt)
-    elif pid == 0x2c: STATS["animate"] += 1
+    elif pid == 0x13: track_move(pkt)
+    elif pid == 0x1b: note_eating(pkt)
+    elif pid == 0x2c: STATS["animate"] += 1; itemfx_swing()
     elif pid == 0x80: handle_inventory_data(pkt)
     elif pid == 0x81:      # GenoaOpenInventory (129): the client sends it when the inventory screen opens -> answer with the full inventory (GenoaInventoryData)
         log("   client opened the inventory -> sending GenoaInventoryData")
         try: send_game(pk_genoa_inventory())
         except Exception as e: log(f"   inventory reply failed: {e!r}")
     elif pid == 0x89: note_transform(pkt)
+    elif pid == 0x92: start_leaving()
     elif pid == 0x24: handle_player_action(pkt)
     elif pid == 0x45:
         req, _ = rd_varint(pkt, 1); req = (req >> 1) ^ -(req & 1)
@@ -1229,7 +1997,7 @@ def handle_payload(p, dst):
     elif pid == 0x00:
         send_reliable(b"\x03" + p[1:9] + struct.pack(">Q", int((time.time() - t0) * 1000)))
     elif pid == 0x13: log("RakNet: client new incoming connection")
-    elif pid == 0x15: log("RakNet: client DISCONNECT")
+    elif pid == 0x15: (log("RakNet: client DISCONNECT"), drops_flush(), MOBS.reset(), LIFE.update(on=False), end_knockout())
     elif pid == 0xfe: on_game_frame(p)
     else: log(f"   frame id=0x{pid:02x} {hx(p)}")
 

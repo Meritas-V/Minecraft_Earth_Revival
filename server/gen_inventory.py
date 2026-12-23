@@ -58,7 +58,7 @@ USE_TYPES_ON = _os_env = __import__("os").environ.get("MCE_USETYPES", "1") != "0
 USE_BY_NAME_OLD = dict({n: "Destroy" for n in ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe", "diamond_pickaxe", "wooden_axe", "stone_axe", "iron_axe", "diamond_axe")}, **{"apple": "Consume", "bread": "Consume", "crafting_table": "InteractAndBuild", "furnace": "InteractAndBuild"})
 USE_BY_NAME = dict(USE_BY_NAME_OLD)
 if FULL:
-    USE_BY_NAME.update({n: "Destroy" for n in itemdefs.TOOLS}); USE_BY_NAME["shears"] = "Destroy"
+    USE_BY_NAME.update({n: "Destroy" for n in itemdefs.TOOLS}); USE_BY_NAME.update({n: "Destroy" for n in itemdefs.TOOLS if n.endswith("_sword")}); USE_BY_NAME["shears"] = "Destroy"; USE_BY_NAME["spawn_egg"] = "InteractAndBuild"; import interact as _ia; USE_BY_NAME.update({n: "InteractAndBuild" for n in [*_ia.DOOR_ITEM, "redstone"]})
     USE_BY_NAME.update({n: "Consume" for n in itemdefs.FOOD if n != "cake"})
 BLOCK_USE = __import__("os").environ.get("MCE_BLOCK_USE", "InteractAndBuild")   # ItemUseType enum decoded 11 Dec: Use=1 Destroy=2 Interact=3 Build=4 InteractAndBuild=5 BuildAttack=6 Consume=7 None=8 InteractDestroy=9
 def use_type(name, typ, default):
@@ -91,6 +91,14 @@ def envelope(result):
 
 
 CLIENT_NAME = {"concrete_powder": "concretePowder", "sea_lantern": "seaLantern"}     # 13 Dec: names the client's own lang/blocks.json use (ids stay keyed by our key)
+# Food heals through boostMetadata: the client (ProcessConsumeItemEvents 02e13298) wants attribute Healing (7), type InventoryItem (5) and sums the effects
+# with type Health (4) and target Player (1). Field names from the parsers 01bf6b98 / 01bf909c, words from the enum tables 01c0f1f0, 01c109e8, 01c00ff8, 01c03dc0.
+FOOD_BOOST = __import__("os").environ.get("MCE_FOOD_BOOST", "1") != "0"
+def food_boost(name):
+    if not (FULL and FOOD_BOOST and name in itemdefs.FOOD and name != "cake"): return None
+    return {"name": name, "attribute": "Healing", "type": "InventoryItem", "canBeDeactivated": False, "canBeRemoved": False, "activeDuration": None, "additive": False,
+            "level": None, "effects": [{"type": "Health", "duration": None, "value": float(itemdefs.FOOD_HEAL.get(name, 1)), "unit": "Increment", "targets": "Player",
+                                        "items": [], "itemScenarios": [], "activation": "Instant", "modifiesType": None}], "scenario": None, "cooldown": None}
 def catalog_entry(key, typ, cat, v):
     """v = variant knobs: use ('None'|'none'), audio (None|dict), block_meta/item_meta on|off.  key = 'name' or 'name:aux' (see itemdefs.key)"""
     name, aux = itemdefs.split(key)
@@ -107,7 +115,7 @@ def catalog_entry(key, typ, cat, v):
         "id": item_id(key),
         "item": {"name": CLIENT_NAME.get(name, name), "aux": aux, "type": typ, "useType": use_type(name, typ, v["use"]), "tapSpeed": None, "heal": None, "nutrition": None,
                  "mobDamage": None, "blockDamage": (TOOLS[name][1] if name in TOOLS else BLOCK_DAMAGE), "health": None, "blockMetadata": block_meta, "itemMetadata": item_meta,
-                 "boostMetadata": None, "journalMetadata": None, "audioMetadata": v["audio"], "clientProperties": {}},
+                 "boostMetadata": food_boost(name), "journalMetadata": None, "audioMetadata": v["audio"], "clientProperties": {}},
         "rarity": "Common", "category": cat, "burnRate": ({"burnTime": itemdefs.FUEL[name][0], "heatPerSecond": itemdefs.FUEL[name][1]} if FULL and name in itemdefs.FUEL and (name != "coal" or aux in (0, 1)) else (None if FULL else {"coal": {"burnTime": 80, "heatPerSecond": 10}, "log": {"burnTime": 15, "heatPerSecond": 5}, "planks": {"burnTime": 15, "heatPerSecond": 5}}.get(name))), "fuelReturnItems": [], "consumeReturnItems": [],
         "deprecated": False, "stacks": True, "fragmentsRequired": 0,
         "experience": 0, "experiencePoints": {k: 0 for k in XP_KEYS},

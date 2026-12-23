@@ -1,0 +1,130 @@
+[
+ {
+  "key": "flat1",
+  "size": 16,
+  "type": "overworld",
+  "seed": 1337
+ },
+ {
+  "key": "medium",
+  "size": 24,
+  "type": "nether",
+  "seed": 5
+ },
+ {
+  "key": "large",
+  "size": 32,
+  "type": "overworld",
+  "seed": 99
+ },
+ {
+  "key": "huge",
+  "size": 48,
+  "type": "overworld",
+  "seed": 2024
+ },
+ {
+  "key": "forest",
+  "size": 24,
+  "type": "overworld",
+  "seed": 516,
+  "gen": 2,
+  "style": "forest"
+ },
+ {
+  "key": "flowers",
+  "size": 16,
+  "type": "overworld",
+  "seed": 617,
+  "gen": 2,
+  "style": "flowers"
+ },
+ {
+  "key": "taiga",
+  "size": 24,
+  "type": "overworld",
+  "seed": 718,
+  "gen": 2,
+  "style": "taiga"
+ },
+ {
+  "key": "snowy",
+  "size": 24,
+  "type": "overworld",
+  "seed": 819,
+  "gen": 2,
+  "style": "snowy"
+ },
+ {
+  "key": "mountains",
+  "size": 24,
+  "type": "overworld",
+  "seed": 920,
+  "gen": 2,
+  "style": "mountains"
+ },
+ {
+  "key": "savanna",
+  "size": 24,
+  "type": "overworld",
+  "seed": 1021,
+  "gen": 2,
+  "style": "savanna"
+ },
+ {
+  "key": "jungle",
+  "size": 24,
+  "type": "overworld",
+  "seed": 1122,
+  "gen": 2,
+  "style": "jungle"
+ },
+ {
+  "key": "swamp",
+  "size": 24,
+  "type": "overworld",
+  "seed": 1223,
+  "gen": 2,
+  "style": "swamp"
+ },
+ {
+  "key": "desert",
+  "size": 24,
+  "type": "overworld",
+  "seed": 1324,
+  "gen": 2,
+  "style": "desert"
+ },
+ {
+  "key": "mesa",
+  "size": 24,
+  "type": "overworld",
+  "seed": 1425,
+  "gen": 2,
+  "style": "mesa"
+ },
+ {
+  "key": "mushroom",
+  "size": 24,
+  "type": "overworld",
+  "seed": 1526,
+  "gen": 2,
+  "style": "mushroom"
+ },
+ {
+  "key": "island",
+  "size": 32,
+  "type": "overworld",
+  "seed": 1627,
+  "gen": 2,
+  "style": "island"
+ },
+ {
+  "key": "caverns",
+  "size": 32,
+  "type": "overworld",
+  "seed": 1728,
+  "gen": 2,
+  "style": "caverns"
+ }
+]

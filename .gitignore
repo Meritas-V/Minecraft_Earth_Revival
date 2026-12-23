@@ -14,3 +14,7 @@ tools/
 *.apk
 *.mcpack
 *.zip
+server/active_plate.json
+server/player_state.json
+server/saves/
+patch/icons/

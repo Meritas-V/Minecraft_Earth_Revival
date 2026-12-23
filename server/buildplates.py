@@ -1,34 +1,85 @@
 """Buildplate list + model (shapes decoded from libgenoa, see notes RE_NOTES 'BUILDPLATES')."""
 import base64, json, os, re, uuid
+import plates
 
 PLATE_ID = str(uuid.uuid5(uuid.UUID("6d1c0a52-1b7e-4c63-9a41-7f3d0c2e5b10"), "buildplate:flat1"))
 
 def flat_model(size=16):
-    # one sub-chunk (16x16x16): layer y=0 grass, rest air. idx = x*256 + y*16 + z (layout assumed, verify in game)
-    blocks = [0] * 4096
-    for x in range(16):
-        for z in range(16):
-            blocks[x * 256 + 0 * 16 + z] = 1
-    model = {"format_version": 1,
-             "sub_chunks": [{"position": {"x": 0, "y": 0, "z": 0},
-                             "block_palette": [{"name": "air", "data": 0}, {"name": "grass", "data": 0}],
-                             "blocks": blocks}],
-             "entities": []}
+    # preview only: one grass layer of size x size, in 16x16x16 sub-chunks. idx = x*256 + y*16 + z (layout assumed, verify in game)
+    subs = []
+    for sx in range((size + 15) // 16):
+        for sz in range((size + 15) // 16):
+            blocks = [0] * 4096
+            for x in range(min(16, size - sx * 16)):
+                for z in range(min(16, size - sz * 16)): blocks[x * 256 + z] = 1
+            subs.append({"position": {"x": sx, "y": 0, "z": sz},
+                         "block_palette": [{"name": "air", "data": 0}, {"name": "grass", "data": 0}], "blocks": blocks})
+    model = {"format_version": 1, "sub_chunks": subs, "entities": []}
     return base64.b64encode(json.dumps(model, separators=(",", ":")).encode()).decode()
+
+# Real preview for the plate list (23 Dec). Client reader 03318db8: palette of legacy block name + data, blocks[x*256 + y*16 + z], one entry per 16x16x16 piece;
+# one unknown name drops the whole preview. Model = base64 of the JSON, plain or gzip (0293094c). The renderer centres it by its own size. MCE_PREVIEW=flat = old grass square.
+PREVIEW = os.environ.get("MCE_PREVIEW", "real")
+_NAMES = {0: "air", 8: "flowing_water", 9: "water", 10: "flowing_lava", 11: "lava", 83: "reeds", 54: "planks", 130: "obsidian", 146: "planks", 237: "concrete", 169: "glowstone"}      # chests are drawn as plain blocks here
+_cache, _lock = {}, __import__("threading").Lock()
+# A name or data value the client does not know kills the game: its error message prints a number as text (crash_plates.dmp, 23 Dec: coal_ore data 1).
+# So only values inside the client's own limits (registered at 010e3e6c) go out, everything else becomes 0, which every block has.
+_C16 = set(range(16))
+_OK = {"stone": range(7), "dirt": range(2), "planks": range(6), "sand": range(2), "log": range(12), "log2": (0, 1, 4, 5, 8, 9), "leaves": range(4), "leaves2": range(2), "sandstone": range(4),
+       "tallgrass": range(1, 4), "red_flower": range(11), "double_plant": [*range(6), *range(8, 14)], "brown_mushroom_block": _C16, "red_mushroom_block": _C16, "vine": _C16, "pumpkin": range(4),
+       "wool": _C16, "carpet": _C16, "concrete": _C16, "stained_glass": _C16, "stained_glass_pane": _C16, "stained_hardened_clay": _C16, "water": _C16, "lava": _C16, "flowing_water": _C16, "flowing_lava": _C16}
+def safe(b, m):
+    import itemdefs
+    n = _NAMES.get(b) or (itemdefs.BLOCK.get(b) or {"name": "stone"})["name"]
+    return n, m if m in _OK.get(n, range(8) if n.endswith("_stairs") else ()) else 0
+def real_model(e):
+    """(model, version): the plate as it is saved right now"""
+    path = plates.save_path(e); stamp = int(os.path.getmtime(path)) if os.path.exists(path) else 0
+    k = (e["key"], stamp, json.dumps(e, sort_keys=True))
+    if k in _cache: return _cache[k], stamp
+    import gzip, terrain
+    size = int(e["size"]); lo = -(size // 2); Y0 = 33; H = terrain.H
+    w = terrain.World(int(e["seed"]), (lo, lo, size), Y0); w.style = e.get("style", "mixed") if e.get("gen") == 2 and e["type"] == "overworld" else None
+    w.load_edits(path); terrain.DIM = e["type"]
+    pieces = {}
+    for x in range(size):
+        for z in range(size):
+            bl, da = w.chunk(x + lo >> 4, z + lo >> 4); col = ((x + lo & 15) * 16 + (z + lo & 15)) * H
+            for y in range(Y0, H):
+                b = bl[col + y]
+                if b: pieces.setdefault((x >> 4, y - Y0 >> 4, z >> 4), []).append(((x & 15) * 256 + (y - Y0 & 15) * 16 + (z & 15), b, da[col + y]))
+    subs = []
+    for (px, py, pz), cells in sorted(pieces.items()):
+        pal, blocks = {("air", 0): 0}, [0] * 4096
+        for i, b, m in cells:
+            blocks[i] = pal.setdefault(safe(b, m), len(pal))
+        subs.append({"position": {"x": px, "y": py, "z": pz}, "block_palette": [{"name": n, "data": m} for n, m in pal], "blocks": blocks})
+    raw = json.dumps({"format_version": 1, "sub_chunks": subs, "entities": []}, separators=(",", ":")).encode()
+    for old in [q for q in _cache if q[0] == e["key"]]: del _cache[old]
+    _cache[k] = base64.b64encode(gzip.compress(raw, 6)).decode(); return _cache[k], stamp
+def preview(e):
+    if PREVIEW != "flat":
+        try:
+            with _lock: return real_model(e)
+        except Exception as ex: print(f"           !! preview of {e['key']} failed, using the flat one: {ex!r}", flush=True)
+    return flat_model(int(e["size"])), 0
 
 def _env_vec(name, default):
     try: return [float(v) for v in os.environ.get(name, default).split(",")]
     except Exception: return [float(v) for v in default.split(",")]
 
-def plate():
+def plate(e=None, order=0, full=False):
+    e = e or plates.active()
+    size, bid = int(e["size"]), plates.pid(e)
     off = _env_vec("MCE_OFFSET", "8,33,8")                    # plate point that sits at the AR anchor (experiment: centre of chunk (0,0) at the table-plane height)
     bpm = float(os.environ.get("MCE_BPM", "1.0"))            # blocksPerMeter
-    return {"id": PLATE_ID, "type": "Survival", "numberOfBlocks": 256, "eTag": "flat1-" + ",".join(str(int(v)) for v in off) + "-" + str(bpm),
-            "model": flat_model(), "offset": {"x": off[0], "y": off[1], "z": off[2]},
-            "dimension": {"x": 16, "z": 16}, "blocksPerMeter": bpm,
+    model, stamp = preview(e) if full else ("", 0)
+    return {"id": bid, "type": "Survival", "numberOfBlocks": size * size, "eTag": e["key"] + "-" + str(size) + "-" + ",".join(str(int(v)) for v in off) + "-" + str(bpm) + "-" + PREVIEW + str(stamp),
+            "model": model, "offset": {"x": off[0], "y": off[1], "z": off[2]},
+            "dimension": {"x": size, "z": size}, "blocksPerMeter": bpm,
             "surfaceOrientation": "Horizontal", "lastUpdated": "2026-12-06T12:00:00Z",
-            "locked": False, "requiredLevel": 0, "order": 0, "isModified": False,
-            "templateId": PLATE_ID}
+            "locked": False, "requiredLevel": 0, "order": order, "isModified": False,
+            "templateId": bid}
 
 HOST_IP = __import__("os").environ.get("MCE_HOST_IP") or "10.0.2.2"   # default = emulator alias of this PC; real phone: set MCE_HOST_IP (run_server.bat <PC_IP>)
 HOST_PORT = 19132
@@ -59,10 +110,10 @@ def gameplay_metadata():
     p = plate(); c = meta_cfg()
     o = [float(v) for v in c["offset"]]
     print(f"           [meta] mode={c['mode']} bpm={c['bpm']} offset={o} fullsize={c['fullsize']}", flush=True)
-    return {"worldId": PLATE_ID, "gameplayMode": c["mode"],
+    return {"worldId": p["id"], "gameplayMode": c["mode"],
             "offset": {"x": o[0], "y": o[1], "z": o[2]}, "dimension": p["dimension"], "blocksPerMeter": float(c["bpm"]),
             "surfaceOrientation": p["surfaceOrientation"], "isFullSize": bool(c["fullsize"]),
-            "templateId": PLATE_ID, "rarity": "Common",
+            "templateId": p["id"], "rarity": "Common",
             "breakableItemToItemLootMap": {},
             "snapshotOptions": {"snapshotWorldStorage": "None", "snapshotTriggerConditions": "None"}}
 
@@ -76,7 +127,7 @@ def instance(p):
             "metadata": "", "roleInstance": "local", "gameplayMetadata": gameplay_metadata()}
 
 def server_record(partition, inst):
-    r = instance("/a/b/c/d/" + PLATE_ID + "/instances")
+    r = instance("/a/b/c/d/" + plates.pid(plates.active()) + "/instances")
     r["partitionId"], r["instanceId"] = partition, inst
     return r
 
@@ -86,7 +137,9 @@ def handle(method, path):
     if method == "GET" and m:
         return 200, {"result": server_record(m.group(1), m.group(2)), "expiration": None, "continuationToken": None, "updates": {}}
     if method == "GET" and p == "/api/v1.1/buildplates":
-        return 200, {"result": [plate()], "expiration": None, "continuationToken": None, "updates": {}}
+        return 200, {"result": [plate(e, n, True) for n, e in enumerate(plates.load())], "expiration": None, "continuationToken": None, "updates": {}}
     if method == "POST" and re.match(r"^/api/v1\.1/multiplayer/buildplate/[0-9a-fA-F-]+(/play)?/instances$", p):
+        e = plates.set_active(p.split("/")[5])
+        print(f"           [plate] opening {e['key']} {e['size']}x{e['size']} {e['type']}", flush=True)
         return 200, {"result": instance(p), "expiration": None, "continuationToken": None, "updates": {}}
     return None

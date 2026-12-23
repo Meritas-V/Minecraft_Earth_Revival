@@ -1,6 +1,6 @@
 """Natural-looking terrain + editable world store for the Genoa/Bedrock replacement server.
 Legacy block ids (client reads 1 byte id + 4-bit data per block). Max height 96 (6 sub-chunks), see bedrock_server.py notes."""
-import math, struct
+import json, math, struct
 
 import os
 NEWGEN = os.environ.get("BEDROCK_GEN", "new") != "classic"      # 13 Dec: worldgen.py (biomes, caves, ores, trees); BEDROCK_GEN=classic = the old height-noise generator
@@ -54,11 +54,29 @@ class World:
         self.hm_full = hm_full                      # send heightmap 96 everywhere (the config that rendered bright)
         self.plate = plate                          # (minx, minz, size) -> everything outside this square is air (exposes the cross-section); None = infinite world
         self.chunks = {}                            # (cx,cz) -> (blocks, data)   index (x*16+z)*H + y
+        self.edits, self.save_file, self.dirty = {}, None, False      # player changes: (x,y,z) -> (id, meta), see load_edits()
+
+    def load_edits(self, path):
+        self.save_file = path
+        try:
+            for k, v in json.load(open(path, encoding="utf-8")).items(): self.edits[tuple(int(n) for n in k.split(","))] = (v[0], v[1])
+        except FileNotFoundError: pass
+        self.chunks.clear()
+
+    def flush_edits(self):
+        if not (self.dirty and self.save_file): return
+        self.dirty = False
+        tmp = self.save_file + ".tmp"
+        json.dump({f"{x},{y},{z}": list(v) for (x, y, z), v in list(self.edits.items())}, open(tmp, "w", encoding="utf-8"))
+        os.replace(tmp, self.save_file)
 
     def _gen(self, cx, cz):
         if DIM != "overworld":
             import dimgen
             return dimgen.gen(DIM, self, cx, cz)
+        if getattr(self, "style", None) and not self.flat and not self.chunktest:      # plates with "gen": 2
+            import worldgen2
+            return worldgen2.gen(self, cx, cz)
         if NEWGEN and not self.flat and not self.chunktest:
             import worldgen
             return worldgen.gen(self, cx, cz)
@@ -151,6 +169,10 @@ class World:
         c = self.chunks.get((cx, cz))
         if c is None:
             c = self.chunks[(cx, cz)] = self._gen(cx, cz)
+            for (x, y, z), (bid, meta) in list(self.edits.items()):
+                if (x >> 4, z >> 4) == (cx, cz):
+                    i = ((x & 15) * 16 + (z & 15)) * H + y
+                    c[0][i] = bid; c[1][i] = meta
         return c
 
     def get_block(self, x, y, z):
@@ -163,6 +185,7 @@ class World:
         b, d = self.chunk(x >> 4, z >> 4)
         i = ((x & 15) * 16 + (z & 15)) * H + y
         b[i] = bid; d[i] = meta & 15
+        self.edits[(x, y, z)] = (bid, meta & 15); self.dirty = True
         return True
 
     def payload(self, cx, cz):
@@ -189,5 +212,13 @@ class World:
                     if self.hm_full: break
                     if blocks[col + y] not in (AIR, TALLGRASS, DANDELION, POPPY): t = y + 1; break
                 hm += struct.pack("<H", t)
-        out += bytes(hm) + b"\x01" * 256 + b"\x00"
+        bio = b"\x01" * 256                           # biome per column (z*16+x), colours grass, leaves and water; 1 = plains
+        if getattr(self, "style", None) and DIM == "overworld" and os.environ.get("BEDROCK_BIOMES", "1") != "0":
+            import worldgen2; bio = worldgen2.biomes(self, cx, cz)
+        out += bytes(hm) + bio + b"\x00"
+        for bid in getattr(self, "actors", ()):              # chests etc. are only drawn when their block data follows the chunk
+            i = blocks.find(bid)
+            while i >= 0:
+                import containers
+                x, z, y = i // H >> 4, i // H & 15, i % H; out += containers.block_actor_nbt(bid, (cx << 4) + x, y, (cz << 4) + z); i = blocks.find(bid, i + 1)
         return bytes(out)

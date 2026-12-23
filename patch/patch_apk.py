@@ -9,6 +9,7 @@ overwrites them in place with http://<ip>:<port> (shorter, NUL padded, so
 nothing else in the file moves), drops the old signature, then signs +
 zipaligns with uber-apk-signer. Output goes to out/.
 """
+import json
 import shutil
 import struct
 import subprocess
@@ -114,15 +115,117 @@ OPTIONAL_PATCHES = [
 ]
 CLAMP_MODE = "--clamp-mode" in sys.argv
 
+# EXPERIMENT --crack-tick: InGamePlayScreen::vfn97 @ghidra 0x217e33c runs the block-crack tick (0x1770824) only when bit0 of the local player's flags (+0x104)
+# is set; otherwise it calls a 'ret' stub (0x1770820) at 0x217e4a4. Point that call at the real tick so cracks advance (b += dt*20*rate) regardless.
+CRACK_PATCHES = [
+    (0x207E4A4, [0x97D7C8DF], [0x97D7C8E0],
+     "InGamePlayScreen::vfn97 @0x217e33c: else-branch 'bl 0x1770820' (ret stub) -> 'bl 0x1770824' (real crack tick) [EXPERIMENT --crack-tick]"),
+]
+CRACK_TICK = "--crack-tick" in sys.argv
+
+# EXPERIMENT --crack-visible: FUN_0176f820 @ghidra 0x176f820 (called per crack entry by the crack mesh builder 0x1771cac) decides whether a cracking block is 'visible /
+# destroyable by the local player'; when it returns 0 the entry is skipped. Force it to return 1 ('mov w0,#1 ; ret').
+CRACK_VIS_PATCHES = [
+    (0x166F820, [0xD10103FF, 0xF9000BF6], [0x52800020, 0xD65F03C0],
+     "crack visibility test FUN_0176f820 @0x176f820: 'sub sp,sp,#0x40...' -> 'mov w0,#1 ; ret' (always draw cracks) [EXPERIMENT --crack-visible]"),
+]
+CRACK_VIS = "--crack-visible" in sys.argv
+
+# EXPERIMENT --crack-events: the LevelEvent wrapper @ghidra 0x1b3560c forwards every event to the renderer handler FUN_01775254 EXCEPT 3600/3601/3602
+# ('sub w8,w8,#0xe10 ; cmp w8,#3 ; b.lo <return>' at 0x1b35708): crack START/STOP/UPDATE are silently dropped there. NOP the 'b.lo' so they reach the handler.
+CRACK_EVT_PATCHES = [
+    (0x1A3570C, [0x540013C3], [0xD503201F],
+     "LevelEvent wrapper @0x1b3560c: 'b.lo <return>' for ids 3600..3602 -> nop, so crack events reach FUN_01775254 [EXPERIMENT --crack-events]"),
+]
+CRACK_EVT = "--crack-events" in sys.argv
+
+# EXPERIMENT --hand-force: InGamePlayScreen::vfn97 @0x217e33c only calls _renderFirstPerson3DObjects (vslot 0x338 = 0x2180218) and the pass after it (0x340) when the
+# screen's gate (vslot 0x320) returns true. Two gate implementations exist: 0x217f9a8 (vtables 1,2,5) and 0x2182a98 (vtables 3,4). Force both to 'mov w0,#1 ; ret'.
+# Outcome: first-person hand/tool visible, or a crash inside 0x2180218/0x2180760 (= the pass really runs; the crash dump then names what is missing), or nothing
+# (then vfn97 is never reached or exits early at its own checks before 0x217e4b8).
+HAND_PATCHES = [
+    (0x207F9A8, [0xF81E0FF4, 0xA9017BF3], [0x52800020, 0xD65F03C0],
+     "first-person gate A @0x217f9a8: 'str x20,[sp,#-0x20]!...' -> 'mov w0,#1 ; ret' [EXPERIMENT --hand-force]"),
+    (0x2082A98, [0xF81E0FF4, 0xA9017BF3], [0x52800020, 0xD65F03C0],
+     "first-person gate B @0x2182a98: 'str x20,[sp,#-0x20]!...' -> 'mov w0,#1 ; ret' [EXPERIMENT --hand-force]"),
+]
+HAND_FORCE = "--hand-force" in sys.argv
+
+# EXPERIMENT --ar-keep: leaving a plate crashes inside ArSession_destroy (libarcore_c.so, dump of 22 Dec 17:09, called from NativeARSession::_destroy @0x1145e54).
+# NativeARSession::stop (ArSession_pause) always runs right before it, so the camera is already released. NOP the destroy call: the old AR session is leaked instead.
+AR_PATCHES = [
+    (0x1045F7C, [0x97FB3831], [0xD503201F],
+     "NativeARSession::_destroy @0x1145f7c: 'bl ArSession_destroy' -> nop (crash when leaving a plate) [EXPERIMENT --ar-keep]"),
+    # Dump of 22 Dec 17:42: AndroidAR::stop @0x1115860 pauses + destroys the session and at once builds a new NativeARSession, whose ArSession_create aborts in
+    # ARCore ("Pure virtual function called!"). So: create ONE session, remember it in 8 unused zero bytes behind .bss (0x67f4f00) and hand it out again every time.
+    (0xF67200, [0]*16,
+     [0xB002C469,0xF947812A,0xB400008A,0xF900004A,
+      0x52800000,0xD65F03C0,0xA9BE7BFD,0xF9000BE2,
+      0x97FEB3C4,0x350000A0,0xF9400BE2,0xF940004A,
+      0xB002C469,0xF907812A,0xA8C27BFD,0xD65F03C0],
+     "code cave #5: ArSession_create wrapper: returns the remembered session if there is one, otherwise creates it and remembers it [EXPERIMENT --ar-keep]"),
+    (0x10486EC, [0x97FB2E91], [0x97FC7AC5],
+     "NativeARSession::_tryInitialize @0x11486ec: 'bl ArSession_create' -> cave #5 [EXPERIMENT --ar-keep]"),
+]
+AR_KEEP = "--ar-keep" in sys.argv
+
+# EXPERIMENT --back-to-map: after a plate, HudScreenFactory::vfn10 @0x2627178 opens the map only if xbox_live_user::is_signed_in (0x193718c). Our Xbox login is faked, so it always
+# opens the sign-in screen, which waits forever in DetermineSignInDirection. Cave #7 (entry of the map-screen maker 0x262727c) remembers in 4 unused zero bytes behind .bss
+# (0x67f4f08) that the map was shown once; cave #6 then picks the map again. The first start still goes through the normal sign-in screen.
+MAP_PATCHES = [
+    (0xF67240, [0]*6, [0x37000095,0xB002C469,0xB94F0929,0x34000049,0x1456FFE5,0x1456FFEF], "code cave #6: signed in OR map already shown -> map screen, else sign-in screen [EXPERIMENT --back-to-map]"),
+    (0xF67260, [0]*5, [0xB002C469,0x5280002A,0xB90F092A,0xD10203FF,0x14570004], "code cave #7: remember that the map screen was made, then carry on in 0x262727c [EXPERIMENT --back-to-map]"),
+    (0x25271E0, [0x36000195], [0x17A90018], "HudScreenFactory::vfn10 @0x26271e0 -> cave #6 [EXPERIMENT --back-to-map]"),
+    (0x252720C, [0x3707FED5], [0x17A9000D], "HudScreenFactory::vfn10 @0x262720c -> cave #6 [EXPERIMENT --back-to-map]"),
+    (0x252727C, [0xD10203FF], [0x17A8FFF9], "map screen maker @0x262727c -> cave #7 [EXPERIMENT --back-to-map]"),
+]
+BACK_TO_MAP = "--back-to-map" in sys.argv
+
+# EXPERIMENT --all-blocks: InventoryCatalog::findItemById @0x32a63e0 knows only the 245 blocks listed in 0x315ca60. For any other block (chest, furnace, ender chest, hopper, anvil...)
+# it returns null, the app then thinks the held block has no use and never sends the tap. Now an unlisted block is looked up in the catalog by its own name (0x32b58f0), aux 0,
+# the same call the listed blocks end in (0x31896ec). The code sits on top of the 'throw bad_function_call' path of the same function.
+BLOCK_PATCHES = [
+    (0x3088efc, [0x321D03E0,0x977990C0,0xB001A7A8,0xF9408D08,0xB001A7C1,0xD001A782,0x91004108], [0xF9400A68,0xF9400108,0x91008101,0xAA1403E0,0x2A1F03E2,0x9404B278,0x17FFFFF7],
+     "findItemById @0x3188efc: throw path -> look the block up by name [EXPERIMENT --all-blocks]"),
+    (0x3088ed0, [0xB4000100], [0xB4000160], "findItemById @0x3188ed0: unlisted block -> look it up by name instead of null [EXPERIMENT --all-blocks]"),
+    # Chest in the hand: block shape 0x16 (chests) is sent to the old entity renderer (ActorBlockRenderer), which shows nothing in the AR view. Draw it as a plain cube like a furnace;
+    # the resource pack has chest_inventory_* textures for exactly that.
+    (0x164a2ac, [0x54000780], [0xD503201F], "held item mesh @0x174a2ac: do not skip shape 0x16 (chest) [EXPERIMENT --all-blocks]"),
+    (0x16473c4, [0x71005B7F], [0x713FFF7F], "ItemInHandRenderer::vfn4 @0x17473c4: chest takes the normal block path [EXPERIMENT --all-blocks]"),
+    (0x50ece94, [0xFC4F1C14], [0xFC4F1B8C], "BlockTessellator @0x16de8d8 jump table: shape 0x16 (chest) -> plain cube [EXPERIMENT --all-blocks]"),
+    # Furnace crash (23 Dec): right after a furnace block entity is created the game calls its vfn14 @0x39c93ec, which locks the mutex inside the furnace's sound object (+0x350).
+    # That object is only made on the first tick (0x39c7a1c), the constructor leaves it null (0x39c6410) -> lock(null + 8). vfn17 @0x39c95d0 (switches the sound off) has the same hole.
+    # Both only do sound -> return at once.
+    (0x38c93ec, [0xD101C3FF], [0xD65F03C0], "furnace block entity vfn14 @0x39c93ec -> ret (crash on placing a furnace) [EXPERIMENT --all-blocks]"),
+    (0x38c95d0, [0xF81E0FF4], [0xD65F03C0], "furnace block entity vfn17 @0x39c95d0 -> ret (same null sound object) [EXPERIMENT --all-blocks]"),
+]
+ALL_BLOCKS = "--all-blocks" in sys.argv
+
+# EXPERIMENT --arrow-trail: Arrow::normalTick @0x37dc3d8 spawns 4 basic_crit_particle every tick with no condition. Cave #8 skips them when the arrow did not move this tick
+# (previous position +0xf0 equals position +0xf90).
+ARROW_PATCHES = [
+    (0xf67280, [0]*11, [0xF9000BE8,0xF9407A69,0xF947CA6A,0xB940FA6B,0xB94F9A6C,0xEB0A013F,0x54000061,0x6B0C017F,0x54000040,0x149DD479,0x149DD4CA], "code cave #8: arrow did not move -> no trail particles [EXPERIMENT --arrow-trail]"),
+    (0x36dc484, [0xF9000BE8], [0x17622B7F], "Arrow::normalTick @0x37dc484 -> cave #8 [EXPERIMENT --arrow-trail]"),
+]
+ARROW_TRAIL = "--arrow-trail" in sys.argv
+
+# DEBUG PROBE --brk=<ghidra addr>[,<addr>...]: overwrite the instruction at that ghidra address with 'brk #0' (hard crash). The app dying proves the instruction is reached.
+BRK_ADDRS = [int(a, 16) for arg in sys.argv if arg.startswith("--brk=") for a in arg[6:].split(",") if a]
+
 
 def apply_code_patches(data):
     data = bytearray(data)
-    for off, old, new, note in CODE_PATCHES + (OPTIONAL_PATCHES if CLAMP_MODE else []):
+    for off, old, new, note in CODE_PATCHES + (OPTIONAL_PATCHES if CLAMP_MODE else []) + (CRACK_PATCHES if CRACK_TICK else []) + (CRACK_VIS_PATCHES if CRACK_VIS else []) + (CRACK_EVT_PATCHES if CRACK_EVT else []) + (HAND_PATCHES if HAND_FORCE else []) + (AR_PATCHES if AR_KEEP else []) + (MAP_PATCHES if BACK_TO_MAP else []) + (BLOCK_PATCHES if ALL_BLOCKS else []) + (ARROW_PATCHES if ARROW_TRAIL else []):
         cur = struct.unpack_from("<%dI" % len(old), data, off)
         if list(cur) != old:
             sys.exit(f"code patch at {off:#x} does not match the expected original bytes ({note})")
         struct.pack_into("<%dI" % len(new), data, off, *new)
         print(f"  code patch @ {off:#x}: {note}")
+    for ga in BRK_ADDRS:
+        off = ga - 0x100000
+        old = struct.unpack_from("<I", data, off)[0]
+        struct.pack_into("<I", data, off, 0xD4200000)
+        print(f"  PROBE brk #0 @ ghidra {ga:#x} (file {off:#x}), original instruction {old:#010x}")
     return bytes(data)
 
 
@@ -161,6 +264,19 @@ def apply_playfab_redirect(data, ip):
 # The APK ships ui/sunset_overlay_screen.json and ui/sunset_shutdown_screen.json (and lists them in contents.json) but
 # _ui_defs.json does not load them, so createUIScene() finds no definition -> NULL root control -> crashes (#5, #6).
 UI_DEFS = "assets/resource_packs/genoa_base/ui/_ui_defs.json"
+
+
+# Missing slot icons (anvil, glass bottle, shield...): make_icons.py draws them into patch/icons, here they become files of the app's own base pack.
+# The game looks a texture up in every pack it has loaded, and the downloaded pack simply does not contain these.
+BASE_PACK = "assets/resource_packs/genoa_base/"
+ICONS = sorted((Path(__file__).resolve().parent / "icons").glob("*.png"))
+
+
+def patch_contents(data):
+    """the base pack lists its files in contents.json"""
+    c = json.loads(data.decode("utf-8-sig")); have = {e["path"] for e in c["content"]}
+    c["content"] += [{"path": f"textures/ui/items/{p.name}"} for p in ICONS if f"textures/ui/items/{p.name}" not in have]
+    return json.dumps(c, indent=4).encode("utf-8")
 
 
 def patch_ui_defs(data):
@@ -295,7 +411,7 @@ def patch_lib(data, ip):
 
 
 def main():
-    if len(sys.argv) not in (2, 3, 4):
+    if len(sys.argv) < 2:
         sys.exit("usage: python patch_apk.py <backend-ip> [--debug]   (10.0.2.2 for the Android Studio emulator, your PC's LAN IP for a real phone)")
     ip = sys.argv[1]
     debug = "--debug" in sys.argv[2:]
@@ -317,6 +433,8 @@ def main():
                     data = patch_lib(data, ip)
                 elif name == UI_DEFS:
                     data = patch_ui_defs(data)
+                elif name == BASE_PACK + "contents.json" and ICONS:
+                    data = patch_contents(data)
                 elif name == NSC:
                     data = patch_nsc(data)
                 elif name == MANIFEST and debug:
@@ -325,6 +443,9 @@ def main():
                 zi.compress_type = info.compress_type
                 zi.external_attr = info.external_attr
                 zout.writestr(zi, data)
+            for p in ICONS:
+                zout.writestr(zipfile.ZipInfo(BASE_PACK + "textures/ui/items/" + p.name, (2020, 12, 18, 0, 55, 0)), p.read_bytes())
+            print(f"  icons: {len(ICONS)} missing slot icons added" if ICONS else "  icons: patch/icons is empty (python patch/make_icons.py draws the missing slot icons)")
         print("Signing + aligning ...")
         subprocess.run(["java", "-jar", str(SIGNER), "-a", str(unsigned), "--out", str(tmp / "signed"), "--allowResign"], check=True)
         signed = sorted((tmp / "signed").glob("*.apk"))

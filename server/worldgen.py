@@ -144,6 +144,7 @@ def gen(world, cx, cz):
                     elif biome == MOUNTAIN and ry >= 6 and n3(wx / 2.0, y / 2.0, wz / 2.0, s, 65) > 0.91: b = EMERALD_ORE
                     elif ry <= 34 and n3(wx / 2.4, y / 2.4, wz / 2.4, s, 66) > 0.83: b = IRON_ORE
                     elif n3(wx / 2.6, y / 2.6, wz / 2.6, s, 67) > 0.81: b = COAL_ORE
+                    if b != STONE: data[col + y] = 0                        # an ore inside granite kept the granite number
                 # --- caves: twisty tunnels where two noise fields are both near 0.5 + occasional big caverns
                 if CAVES_ON and b not in (BEDROCK, WATER, SAND, CLAY) and ry >= 2 and y < top - 2:
                     a = n3(wx / 9.0, y / 6.0, wz / 9.0, s, 31)
