@@ -19,7 +19,10 @@ ITEM_ID = {n: str(uuid.uuid5(NS, n)) for n in ITEM_NAMES}
 ITEM_ID["crafting_table"] = str(uuid.uuid5(NS, "utility:crafting_table_1"))
 ITEM_ID["furnace"] = str(uuid.uuid5(NS, "utility:furnace_1"))
 ID_ITEM = {v: k for k, v in ITEM_ID.items()}
+for _k, _v in itemdefs.PACK_ID.items():
+    if _k in ITEM_ID: ITEM_ID[_k] = _v; ID_ITEM[_v] = _k      # the old made-up id still works too
 START_COUNT = 64
+CRYSTALS = {"adventure_crystal_common": 5, "adventure_crystal_uncommon": 3, "adventure_crystal_rare": 2, "adventure_crystal_epic": 1, "adventure_crystal_legendary": 1}      # a first handful, once
 GIVE_NEW = 64 if __import__("os").environ.get("MCE_GIVE_ALL", "0") == "1" else 0
 N_CRAFT, N_SMELT = 4, 4          # slots handed to the client (all unlocked)
 INSTANT = True                    # every craft/smelt completes immediately, price 0
@@ -34,8 +37,16 @@ def load():
     except Exception:
         return {}
 
-def store(d):
-    SAVE.write_text(json.dumps(d, indent=1), encoding="utf-8")
+def write_whole(path, text):
+    """write next to it and swap: the file is always complete, even when the app gets killed in the middle"""
+    import os
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh: fh.write(text)
+    for n in range(20):
+        try: os.replace(tmp, path); return
+        except PermissionError: time.sleep(.01)                  # Windows: somebody is reading it right now
+    os.replace(tmp, path)
+def store(d): write_whole(SAVE, json.dumps(d, indent=1))
 
 def block_ids(kind):
     n = N_CRAFT if kind == "crafting" else N_SMELT
@@ -76,7 +87,7 @@ def owned(sv):
     if o is None:
         o = {n: START_COUNT for n in ITEM_NAMES}
     for n in ITEM_NAMES:          # items added later (13 Dec: the full item list) start at GIVE_NEW (0 normally, 64 with MCE_GIVE_ALL=1)
-        if n not in o: o[n] = GIVE_NEW
+        if n not in o: o[n] = max(GIVE_NEW, CRYSTALS.get(n, 0))
     return o
 
 def recipes():
@@ -167,6 +178,9 @@ def start(kind, bid, body):
     sv["owned"] = o
     out_n = ID_ITEM.get(r["output"]["itemId"])
     out_q = r["output"]["quantity"] * mult          # total that will be credited on collect
+    import stats
+    if kind == "crafting": stats.add("craft", out_n, out_q)
+    else: stats.add("smelt", f"in:{need[0][0]}", mult); stats.add("smelt_out", out_n, out_q)
     slot.update({"sessionId": _pick(body, "sessionId", default=str(uuid.uuid4())), "recipeId": rid,
                  "output": {"itemId": r["output"]["itemId"], "quantity": r["output"]["quantity"]}, "escrow": [],   # 13 Dec: PER-UNIT quantity; the client multiplies it by "available" (5 sand showed 25 when this held the total)
                  "completed": mult, "available": mult, "total": mult,
@@ -239,6 +253,7 @@ def consume(item):
     if not heal or o.get(name, 0) <= 0:
         print(f"           [eat] {name or item}: not food or none left", flush=True); return 200, character_profile()
     o[name] -= 1; sv["owned"] = o; sv["hotbar"] = fit_hotbar(sv); store(sv)
+    import stats; stats.add("eat", itemdefs.split(name)[0])
     st = player_state(); st["eaten"] += heal; st["health"] = min(MAX_HP, st["health"] + heal)
     tmp = STATE.with_suffix(".tmp2"); tmp.write_text(json.dumps(st)); tmp.replace(STATE)
     print(f"           [eat] {name} +{heal} -> health {st['health']:.0f}, {o[name]} left", flush=True)
@@ -252,7 +267,12 @@ def character_profile():
 
 def handle(method, path, body_text):
     sv = None
-    import buildplates
+    import buildplates, adventures, challenges, tappables, store as shop
+    if method == "POST" and path == "/api/v1.1/mod/plate-name":              # our own code in the app: "<plate>|<new name>"
+        import plates; tag, _, new = (body_text or "").partition("|"); p = plates.rename(tag, new)
+        print(f"           [name] {tag.split('-')[0]}: " + (f"now called '{p['name']}'" if p else "not saved, unknown plate or empty name"), flush=True); return (200 if p else 400), env(bool(p))
+    r = shop.handle(method, path, body_text) or adventures.handle(method, path, body_text) or challenges.handle(method, path, body_text) or tappables.handle(method, path, body_text)
+    if r: return r
     r = buildplates.handle(method, path)
     if r:
         print(f"           [buildplates] {method} {path}", flush=True)

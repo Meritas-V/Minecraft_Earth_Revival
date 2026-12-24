@@ -283,6 +283,7 @@ if FULL:
     for _n in NATURE_ITEMS: _add(_n, 0, "Item", "Nature")
     for _n in MATERIALS:
         for _aux in VARIANTS.get(_n, [0]): _add(_n, _aux, "Item", "Items")
+    for _i, _n in enumerate(("common", "uncommon", "rare", "epic", "legendary")): _add("adventure_crystal_" + _n, 0, "AdventureScroll", "Items", 2263 + _i)      # item numbers from the client (038e8f18); the menu lists items of this type, one per rarity (02a4f270)
     import mobs as _mobs                                        # 22 Dec: mobs are items too: "spawn_egg" with aux = mob number (icons textures/ui/items/spawn_egg_<aux>.png)
     for _aux in _mobs.D: _add("spawn_egg", _aux, "Item", "Mobs", 383)
 # furnace and crafting table keep their special "utility" uuids (see gen_inventory.item_id / game_state)
@@ -323,8 +324,15 @@ def _plant_drop(bid, meta, tool):
     n = random.randint(0, 2)                                            # dead bush
     return ("stick", n) if n else None
 
+# blocks that only come with adventure worlds: farms and a few parts. id -> what it gives when ripe
+FARM = {59: (7, "wheat"), 141: (7, "carrot"), 142: (7, "potato"), 244: (7, "beetroot"), 104: (0, "pumpkin_seeds"), 105: (0, "melon_seeds"), 60: (0, "dirt"), 128: (0, "sandstone")}
+HARD.update({59: 0, 141: 0, 142: 0, 244: 0, 104: 0, 105: 0, 60: 0.6, 128: 0.8}); SHOVEL_BLOCKS.add(60); NEEDS_TOOL.add(128)
 def drop_for(bid, meta, tool, tier):
     """-> (item key, count) or None.  tool = 'pickaxe'|'axe'|'shovel'|'shears'|None, tier = harvest tier number of the held tool."""
+    if bid in FARM:
+        ripe, what = FARM[bid]
+        if ripe and (meta & 7) < ripe: return ("wheat_seeds", 1) if bid == 59 else (what, 1) if bid != 244 else ("beetroot_seeds", 1)
+        return (what, random.randint(1, 3) if ripe else 1)
     b = BLOCK.get(bid)
     if bid in (18, 161, 31, 32): return _plant_drop(bid, meta, tool)
     if not b or b["drop"] == "-": return None
@@ -353,3 +361,9 @@ def load_recipes():
 
 if __name__ == "__main__":
     print(len(BLOCK), "blocks,", len(ITEMS), "items (", sum(1 for v in ITEMS.values() if v["type"] == "Block"), "blocks )")
+
+# Crystals: the crystal screen has no names, it draws textures/ui/items/<item id>.png (0278127c, 02616f24). So these need Mojang's own ids, found by comparing the pictures in the pack.
+# The common one has the same picture as the tutorial crystal, only one id with it exists.
+PACK_ID = {"adventure_crystal_common": "4f16a053-4929-263a-c91a-29663e29df76", "adventure_crystal_uncommon": "81a84b7e-928f-7157-254c-6543e90dbc59",
+           "adventure_crystal_rare": "123dd088-ba76-71ce-b40c-2f05b948f303", "adventure_crystal_epic": "1d549957-68d0-730a-56f3-d33996738d84",
+           "adventure_crystal_legendary": "d4a33ef6-baf2-3e1c-eeb4-d382f61868bb"}

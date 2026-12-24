@@ -83,7 +83,7 @@ XP_KEYS = ["unknown", "tappable", "buildplate", "encounter", "level", "challenge
 def item_id(name):
     if name in ("crafting_table", "furnace"):   # == first utility block id used by game_state.py
         return str(uuid.uuid5(NS, "utility:" + name + "_1"))
-    return str(uuid.uuid5(NS, name))
+    return itemdefs.PACK_ID.get(name) or str(uuid.uuid5(NS, name))
 
 
 def envelope(result):
@@ -104,7 +104,7 @@ def catalog_entry(key, typ, cat, v):
     name, aux = itemdefs.split(key)
     block_meta = {"health": float(max(1, round(BLOCK_HARDNESS.get(name, 3) * HEALTH_SCALE))), "efficiencyCategory": BLOCK_KIND.get(name, v["eff"])} if (typ == "Block" and v["meta"]) else None
     item_meta = None
-    if typ == "Item" and v["meta"]:
+    if typ in ("Item", "AdventureScroll") and v["meta"]:
         tier, bdmg, mdmg = TOOLS.get(name, (None, 0.0, 0.0))
         item_meta = {"useType": use_type(name, typ, v["use"]), "alternativeUseType": "None" if USE_TYPES_ON else v["use"], "mobDamage": float(mdmg),
                      "blockDamage": float(bdmg), "weakDamage": 0.0, "nutrition": 0.0, "heal": 0.0, "efficiencyType": tier or v["eff"], "maxHealth": 0.0}
@@ -116,7 +116,7 @@ def catalog_entry(key, typ, cat, v):
         "item": {"name": CLIENT_NAME.get(name, name), "aux": aux, "type": typ, "useType": use_type(name, typ, v["use"]), "tapSpeed": None, "heal": None, "nutrition": None,
                  "mobDamage": None, "blockDamage": (TOOLS[name][1] if name in TOOLS else BLOCK_DAMAGE), "health": None, "blockMetadata": block_meta, "itemMetadata": item_meta,
                  "boostMetadata": food_boost(name), "journalMetadata": None, "audioMetadata": v["audio"], "clientProperties": {}},
-        "rarity": "Common", "category": cat, "burnRate": ({"burnTime": itemdefs.FUEL[name][0], "heatPerSecond": itemdefs.FUEL[name][1]} if FULL and name in itemdefs.FUEL and (name != "coal" or aux in (0, 1)) else (None if FULL else {"coal": {"burnTime": 80, "heatPerSecond": 10}, "log": {"burnTime": 15, "heatPerSecond": 5}, "planks": {"burnTime": 15, "heatPerSecond": 5}}.get(name))), "fuelReturnItems": [], "consumeReturnItems": [],
+        "rarity": name[18:].capitalize() if typ == "AdventureScroll" else "Common", "category": cat, "burnRate": ({"burnTime": itemdefs.FUEL[name][0], "heatPerSecond": itemdefs.FUEL[name][1]} if FULL and name in itemdefs.FUEL and (name != "coal" or aux in (0, 1)) else (None if FULL else {"coal": {"burnTime": 80, "heatPerSecond": 10}, "log": {"burnTime": 15, "heatPerSecond": 5}, "planks": {"burnTime": 15, "heatPerSecond": 5}}.get(name))), "fuelReturnItems": [], "consumeReturnItems": [],
         "deprecated": False, "stacks": True, "fragmentsRequired": 0,
         "experience": 0, "experiencePoints": {k: 0 for k in XP_KEYS},
     }

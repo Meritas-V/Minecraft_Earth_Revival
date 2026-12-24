@@ -28,6 +28,7 @@ BIOMES = {
  "mesa":      B(37, 22, 22, [("cactus", .005)], top=(SAND, 1), under=(HARD, 0), bands=True, dead=.02, river=False),
  "mushroom":  B(14, 19, 9, [("hugebrown", .010), ("hugered", .010)], top=(MYCEL, 0), shrooms=.03),
  "island":    B(1, 17, 5, [("oak", .012)], grass=.12, flowers=.02, island=True, river=False),
+ "superflat": B(1, 4, 0, river=False),                                     # bedrock, 2 dirt, grass, see chunk()
  "caverns":   B(3, 30, 8, [("oak", .006), ("spruce", .006)], grass=.10, rocky=True, bigcaves=True),
 }
 MIXED = {(0, 0): "snowy", (0, 1): "taiga", (1, 0): "plains", (1, 1): "forest", (2, 0): "desert", (2, 1): "swamp"}
@@ -74,6 +75,7 @@ class Gen:
         return b
     def height(self, x, z):
         """ground height above the bottom layer; the first free cell is y0 + this"""
+        if self.style == "superflat": return 4
         k = (x, z); h = self.col.get(k)
         if h is not None: return h
         near = [BIOMES[self.biome(x + dx, z + dz)] for dx, dz in ((0, 0), (4, 0), (-4, 0), (0, 4), (0, -4), (7, 7), (-7, -7))] if self.style == "mixed" else [BIOMES[self.style]]      # no cliffs between biomes
@@ -101,7 +103,7 @@ class Gen:
     def _room(self):
         """dungeon: 5x5 inside, cobble walls, a chest. Rule: enough rock above it, and if possible next to a cave so that you can find it"""
         px, pz, n = self.plate; r = random.Random(self.s * 7 + 1)
-        if n < 16 or r.random() > (1 if self.style == "caverns" else .55): return None
+        if self.style == "superflat" or n < 16 or r.random() > (1 if self.style == "caverns" else .55): return None
         best = None
         for _ in range(40):
             x, z, y = r.randint(px + 4, px + n - 5), r.randint(pz + 4, pz + n - 5), r.randint(4, 9)
@@ -173,6 +175,9 @@ class Gen:
             i = ((x - X) * 16 + z - Z) * H + y0 + y
             if not soft or blocks[i] in SOFT: blocks[i] = b; data[i] = m
         cols = [(x, z) for x in range(X, X + 16) for z in range(Z, Z + 16) if self.inside(x, z)]
+        if self.style == "superflat":
+            for x, z in cols: [put(x, y, z, b) for y, b in enumerate((BEDROCK, DIRT, DIRT, GRASS))]
+            return blocks, data
         for x, z in cols:
             b = BIOMES[self.biome(x, z)]; g = self.height(x, z); rocky = b.get("rocky") and self.rock(x, z, g); wet = g <= SEA; shore = g <= SEA + 1 and self.style != "swamp"
             deep = 3 + int(_h(x, z, s, 8) * 2); tilt = int(self.n2(x / 12, z / 12, 44) * 3)
@@ -351,6 +356,7 @@ class Gen:
 
 def of(world):
     g = world.__dict__.get("_g2")
+    if g is None and getattr(world, "adv", None): import advgen; return advgen.of(world)
     if g is None: g = world.__dict__["_g2"] = Gen(world)
     return g
 def gen(world, cx, cz): return of(world).chunk(cx, cz)

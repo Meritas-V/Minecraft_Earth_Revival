@@ -32,11 +32,40 @@ def safe(b, m):
     import itemdefs
     n = _NAMES.get(b) or (itemdefs.BLOCK.get(b) or {"name": "stone"})["name"]
     return n, m if m in _OK.get(n, range(8) if n.endswith("_stairs") else ()) else 0
+# Finished previews are kept in previews\\, one file per plate: making them all takes 5 s on a PC and longer on the phone. The name changes with the plate, its saved blocks and the code that makes the land.
+KEEP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "previews")
+_maker = None
+def kept_file(e, path):
+    import hashlib
+    global _maker
+    here = os.path.dirname(KEEP)
+    if _maker is None: _maker = [f"{n} {os.path.getsize(os.path.join(here, n))}" for n in ("terrain.py", "worldgen.py", "worldgen2.py", "dimgen.py", "structures.py", "blockdefs.py", "buildplates.py") if os.path.exists(os.path.join(here, n))]
+    h = hashlib.sha1(json.dumps([_maker, {k: v for k, v in e.items() if k not in ("name", "got")}], sort_keys=True).encode())
+    if os.path.exists(path):
+        with open(path, "rb") as f: h.update(f.read())
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(e["key"])) + "." + h.hexdigest()[:20]
+def read_kept(name):
+    try:
+        with open(os.path.join(KEEP, name), encoding="ascii") as f: return f.read()
+    except OSError: return None
+def write_kept(name, model):
+    try:
+        os.makedirs(KEEP, exist_ok=True); p = os.path.join(KEEP, name)
+        with open(p + ".tmp", "w", encoding="ascii") as f: f.write(model)
+        os.replace(p + ".tmp", p); all_ = os.listdir(KEEP)
+        old = [n for n in all_ if n != name and n.split(".")[0] == name.split(".")[0]]                                         # the same plate before the last change
+        if len(all_) > 300: old += sorted((n for n in all_ if n.startswith("offer_")), key=lambda n: os.path.getmtime(os.path.join(KEEP, n)))[:100]
+        for n in set(old): os.remove(os.path.join(KEEP, n))
+    except OSError: pass
 def real_model(e):
     """(model, version): the plate as it is saved right now"""
     path = plates.save_path(e); stamp = int(os.path.getmtime(path)) if os.path.exists(path) else 0
     k = (e["key"], stamp, json.dumps(e, sort_keys=True))
     if k in _cache: return _cache[k], stamp
+    kept = kept_file(e, path); model = read_kept(kept)
+    if model:
+        for old in [q for q in _cache if q[0] == e["key"]]: del _cache[old]
+        _cache[k] = model; return model, stamp
     import gzip, terrain
     size = int(e["size"]); lo = -(size // 2); Y0 = 33; H = terrain.H
     w = terrain.World(int(e["seed"]), (lo, lo, size), Y0); w.style = e.get("style", "mixed") if e.get("gen") == 2 and e["type"] == "overworld" else None
@@ -56,7 +85,7 @@ def real_model(e):
         subs.append({"position": {"x": px, "y": py, "z": pz}, "block_palette": [{"name": n, "data": m} for n, m in pal], "blocks": blocks})
     raw = json.dumps({"format_version": 1, "sub_chunks": subs, "entities": []}, separators=(",", ":")).encode()
     for old in [q for q in _cache if q[0] == e["key"]]: del _cache[old]
-    _cache[k] = base64.b64encode(gzip.compress(raw, 6)).decode(); return _cache[k], stamp
+    _cache[k] = base64.b64encode(gzip.compress(raw, 6)).decode(); write_kept(kept, _cache[k]); return _cache[k], stamp
 def preview(e):
     if PREVIEW != "flat":
         try:
@@ -74,15 +103,15 @@ def plate(e=None, order=0, full=False):
     off = _env_vec("MCE_OFFSET", "8,33,8")                    # plate point that sits at the AR anchor (experiment: centre of chunk (0,0) at the table-plane height)
     bpm = float(os.environ.get("MCE_BPM", "1.0"))            # blocksPerMeter
     model, stamp = preview(e) if full else ("", 0)
-    return {"id": bid, "type": "Survival", "numberOfBlocks": size * size, "eTag": e["key"] + "-" + str(size) + "-" + ",".join(str(int(v)) for v in off) + "-" + str(bpm) + "-" + PREVIEW + str(stamp),
+    return {"id": bid, "type": "Survival", "numberOfBlocks": size * size, "eTag": e["key"] + "-" + str(size) + "-" + ",".join(str(int(v)) for v in off) + "-" + str(bpm) + "-" + PREVIEW + str(stamp) + "|" + plates.name(e),
             "model": model, "offset": {"x": off[0], "y": off[1], "z": off[2]},
             "dimension": {"x": size, "z": size}, "blocksPerMeter": bpm,
-            "surfaceOrientation": "Horizontal", "lastUpdated": "2026-12-06T12:00:00Z",
+            "surfaceOrientation": "Horizontal", "lastUpdated": plates.got(e),
             "locked": False, "requiredLevel": 0, "order": order, "isModified": False,
             "templateId": bid}
 
 HOST_IP = __import__("os").environ.get("MCE_HOST_IP") or "10.0.2.2"   # default = emulator alias of this PC; real phone: set MCE_HOST_IP (run_server.bat <PC_IP>)
-HOST_PORT = 19132
+HOST_PORT = int(__import__("os").environ.get("MCE_BEDROCK_PORT", "19132"))
 
 GAMEPLAY_META = __import__("os").environ.get("MCE_GAMEPLAY_META", "1") != "0"   # 0 = send null like before (rollback switch)
 
@@ -117,8 +146,8 @@ def gameplay_metadata():
             "breakableItemToItemLootMap": {},
             "snapshotOptions": {"snapshotWorldStorage": "None", "snapshotTriggerConditions": "None"}}
 
-def instance(p):
-    bid = p.split("/")[5]
+def instance(p): return instance_of(p.split("/")[5])
+def instance_of(bid):
     return {"partitionId": str(uuid.uuid5(uuid.NAMESPACE_URL, "partition")),
             "instanceId": str(uuid.uuid5(uuid.NAMESPACE_URL, "instance:" + bid)),
             "ipV4Address": HOST_IP, "fqdn": HOST_IP, "port": HOST_PORT,

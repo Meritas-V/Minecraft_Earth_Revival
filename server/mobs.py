@@ -1,7 +1,7 @@
 """Mobs on the buildplate: table of every mob the game has a model for, spawning, movement, combat, capture and placing.
 The server decides where mobs are and what they do; the client only draws and animates them.
 aux = the number the client uses for the mob item: item "spawn_egg", aux = this (5000+ read from the client's own table at ghidra 0x10988ac..)."""
-import json, math, os, random, struct, time
+import interact, stats, json, math, os, random, struct, time
 
 # aux: (identifier, body, attitude, health, damage, style, width, height)
 # attitude: passive (runs away when hit) | neutral (fights back) | hostile (goes for the player) | golem (fights hostile mobs)
@@ -73,6 +73,9 @@ HAND_TOOLS = {2258, 2259, 2261}                  # the game's own pickup / inter
 HIT_COOLDOWN, HURT, DEATH = 0.5, 2, 3            # seconds between hits (vanilla 10 ticks); ActorEvent ids
 META = True
 HOSTILES = os.environ.get("BEDROCK_HOSTILES", "1") != "0"
+# what a look, a hit or an arrow passes besides SOFT and water: lava, webs, fire, signs, ladders, rails, plates, crops, pots, repeaters
+THIN = {10, 11, 30, 51, 63, 65, 68, 70, 72, 93, 94, 104, 105, 115, 126, 131, 132, 140, 141, 142, 147, 148, 149, 150, 244}
+SLABS = {44, 158, 182}                           # only half of the cell is solid
 REACH = float(os.environ.get("BEDROCK_MOB_REACH", "4"))        # blocks: melee mobs hit you from this close
 SIGHT = float(os.environ.get("BEDROCK_MOB_SIGHT", "16"))       # blocks: hostile mobs notice you from this far
 LEASH = float(os.environ.get("BEDROCK_MOB_LEASH", "3"))        # blocks: step further than this outside the plate and mobs lose you
@@ -165,11 +168,11 @@ def pk_remove(eid): return b"\x0e" + sv(eid)
 def yaw_to(dx, dz): return math.degrees(math.atan2(-dx, dz))
 
 class Mobs:
-    def __init__(self, send, log, world, height, event=None, drop=None, player=None, hurt_player=None, give=None, hold=None, effect=None):
+    def __init__(self, send, log, world, height, event=None, drop=None, player=None, hurt_player=None, give=None, hold=None, effect=None, mods=None):
         """event(eid, id) -> packet; drop(name, count, cell); player() -> (x,y,z) or None; hurt_player(type, damage, pos, cause); give(item key) -> bool"""
         self.send, self.log, self.world, self.H = send, log, world, height
         self.event, self.drop, self.player, self.hurt_player, self.give, self.hold = event, drop, player, hurt_player, give, hold
-        self.effect = effect
+        self.effect, self.mods = effect, mods
         self.live, self.shots, self.next = {}, {}, 6000
         self.kind, self.path, self.start_at, self.last, self.calm = "overworld", None, None, 0.0, 0.0
         self.next_spawn = {"passive": 0.0, "hostile": 0.0}; self.saved = 0.0
@@ -226,6 +229,7 @@ class Mobs:
     # ---- adding ----
     def spawn(self, aux, x, y, z, hp=None, own=False):
         ident, body, _, maxhp, _, _ = D[aux]; w, h, _ = BODY[body]; now = time.time()
+        if self.mods and self.mods.fire("mob_spawn", type=ident, pos=(x, y, z), placed=own, returning=hp is not None).cancelled: return None
         eid = self.next; self.next += 1
         self.live[eid] = {"aux": aux, "x": x, "y": float(y), "z": z, "yaw": random.uniform(0, 360), "goal": None, "wait": now + random.uniform(1, 4), "hp": hp or maxhp,
                           "hit": 0.0, "panic": 0.0, "dead": None, "queued": None, "angry": 0.0, "atk": now + 3.0, "fuse": None, "own": own}
@@ -236,7 +240,8 @@ class Mobs:
     def place(self, aux, x, y, z):
         """from the inventory, into the cell x,y,z"""
         if aux not in D or self.block(x, y, z) not in SOFT | WATER: return False
-        self.spawn(aux, x + 0.5, y, z + 0.5, own=True); self.save(); return True
+        if self.spawn(aux, x + 0.5, y, z + 0.5, own=True) is None: return False
+        stats.add("place_mob", item_key(aux)); self.save(); return True
     def pick(self, what):
         st = getattr(self.world(), "style", None)
         if what == "hostile": return random.choice(HOSTILE_AT.get(st) or HOSTILE[self.kind])
@@ -245,6 +250,7 @@ class Mobs:
     def populate(self):
         """natural spawning: keeps the plate at a number of animals and hostile mobs that fits its size"""
         now, size = time.time(), self.world().plate[2]
+        if getattr(self.world(), "adv", None): return                # an adventure has its own guards (advgen.py) and no new ones: once it is cleared it is yours to look around in
         cap = {"passive": max(1, min(12, size * size // 64)) if self.kind == "overworld" else 0, "hostile": min(4, size * size // 256) if HOSTILES and getattr(self.world(), "style", None) != "mushroom" else 0}      # no monsters on mushroom islands, as in the real game
         have = {"passive": 0, "hostile": 0}
         for m in self.live.values(): have["hostile" if D[m["aux"]][2] == "hostile" else "passive"] += 1
@@ -343,10 +349,26 @@ class Mobs:
     def near_plate(self, p):
         px, pz, size = self.world().plate
         return px - LEASH <= p[0] <= px + size + LEASH and pz - LEASH <= p[2] <= pz + size + LEASH
+    def meta(self, x, y, z):
+        _, d = self.world().chunk(x >> 4, z >> 4); return d[((x & 15) * 16 + (z & 15)) * self.H + y]
+    def clear(self, x, y, z):
+        """can a look, a hit or an arrow pass this point"""
+        b = self.block(x, y, z)
+        if b in SOFT or b in WATER or b in THIN: return True
+        cx, cy, cz = math.floor(x), math.floor(y), math.floor(z)
+        if b in SLABS: return (y - cy >= 0.5) != bool(self.meta(cx, cy, cz) & 8)
+        if b in interact.DOORS:                                                      # the lower half of a door knows if it is open
+            if self.meta(cx, cy, cz) & 8: cy -= 1
+            return cy >= self.world().y0 and self.block(cx, cy, cz) == b and bool(self.meta(cx, cy, cz) & 4)
+        if b in interact.GATES or b in interact.TRAPS: return bool(self.meta(cx, cy, cz) & (4 if b in interact.GATES else 8))
+        return False
     def sees(self, a, b):
         """nothing solid on the straight line between two points"""
-        n = max(1, int(math.dist(a, b) * 3))
-        return all(self.block(*(a[k] + (b[k] - a[k]) * i / n for k in range(3))) in SOFT | WATER for i in range(1, n))
+        n = max(1, math.ceil(math.dist(a, b) * 8))
+        return all(self.clear(*(a[k] + (b[k] - a[k]) * i / n for k in range(3))) for i in range(1, n + 1))
+    def reaches(self, m, t):
+        """a hit needs a free line to the target, from the head or from the middle of the body"""
+        h = BODY[D[m["aux"]][1]][1]; return any(self.sees((m["x"], m["y"] + h * k, m["z"]), t) for k in (0.85, 0.5))
     def fight(self, eid, m, tgt, now, dt, out):
         who, (tx, ty, tz) = tgt; aux = m["aux"]; ident, body, _, _, dmg, style = D[aux]
         head = m["y"] + BODY[body][1] * 0.85; dist = math.dist((tx, ty, tz), (m["x"], head, m["z"])); flat = math.hypot(tx - m["x"], tz - m["z"])
@@ -356,7 +378,7 @@ class Mobs:
             yaw = yaw_to(tx - m["x"], tz - m["z"])
             if abs((yaw - m["yaw"] + 180) % 360 - 180) > 4: m["yaw"] = yaw; out.append(pk_move(eid, m["x"], m["y"], m["z"], yaw))
         if style == "boom":
-            if dist > REACH + 1: m["fuse"] = None
+            if dist > REACH + 1 or not self.reaches(m, (tx, ty, tz)): m["fuse"] = None       # a wall in between: no fuse, no damage
             elif m["fuse"] is None: m["fuse"] = now + 1.5; self.log(f"   MOB {eid} creeper is about to blow")
             elif now >= m["fuse"]:
                 self.strike(who, aux, max(1, round(dmg * (1 - dist / (REACH + 3)))), (m["x"], m["y"], m["z"]), 11); m["dead"] = now; self.log(f"   MOB {eid} creeper exploded")
@@ -370,7 +392,7 @@ class Mobs:
             m["wind"] = None; sh = SHOT[SHOTS[aux]]; m["atk"] = now + random.uniform(*sh["every"]); m["spat"] = now + 0.9
             out.append(pk_molang(eid, shots_fired=1.0)); self.log(f"   MOB {eid} {ident} shoots from {dist:.0f} blocks")
             self.shoot(now, eid, aux, dmg, who, (m["x"], head, m["z"]), (tx, ty - (0.35 if who == "player" else 0.0), tz), out)
-        elif dist <= REACH:
+        elif dist <= REACH and self.reaches(m, (tx, ty, tz)):
             m["atk"] = now + 1.0; out.append(self.event(eid, 4)); self.strike(who, aux, dmg, (m["x"], m["y"], m["z"]), 2)      # 4 = attack animation
     def strike(self, who, aux, dmg, pos, cause):
         if who == "player": self.hurt_player(FULL_TYPE.get(aux, aux), dmg, pos, cause)
@@ -385,7 +407,7 @@ class Mobs:
             steps = max(1, math.ceil(math.dist((0, 0, 0), v) / 0.2)); q = p
             for i in range(1, steps + 1):
                 c = [p[k] + v[k] * i / steps for k in range(3)]
-                if self.block(*c) not in SOFT | WATER: stuck = True; break
+                if not self.clear(*c): stuck = True; break
                 q = c
             p = list(q); path.append(tuple(p)); v = [v[0] * sh["keep"], v[1] * sh["keep"] - sh["grav"], v[2] * sh["keep"]]
         ang.append(ang[-1]); sid = self.next; self.next += 1
@@ -405,7 +427,7 @@ class Mobs:
         n = max(1, math.ceil(math.dist(a, b) / 0.2))
         for i in range(n + 1):
             x, y, z = (a[k] + (b[k] - a[k]) * i / n for k in range(3))
-            if math.hypot(x - t[0], z - t[2]) < r and t[1] + lo - 0.2 < y < t[1] + hi + 0.2: return True
+            if math.hypot(x - t[0], z - t[2]) < r and t[1] + lo - 0.2 < y < t[1] + hi + 0.2 and (s["who"] != "player" or self.sees((x, y, z), t)): return True
         return False
     def fly(self, now, out):
         for sid, s in list(self.shots.items()):
@@ -422,7 +444,7 @@ class Mobs:
                     s["end"] = now + (ARROW_STAYS if s["stuck"] and s["ident"] == "minecraft:arrow" else 0.1); self.land(sid, s, s["path"][last], out)
                     if s["ident"] == "minecraft:splash_potion" and s["stuck"]:         # the splash still reaches you when it breaks close by
                         t = self.player() if s["who"] == "player" and self.player else None
-                        if t and math.dist((t[0], t[1] - 1.0, t[2]), s["path"][last]) < 3: self.strike("player", s["aux"], max(1, s["dmg"] // 2), s["path"][last], 3)
+                        if t and math.dist((t[0], t[1] - 1.0, t[2]), s["path"][last]) < 3 and self.sees(s["path"][last], t): self.strike("player", s["aux"], max(1, s["dmg"] // 2), s["path"][last], 3)
             if sid in self.shots and not s["end"]: self.ahead(sid, s, out)
     def land(self, sid, s, p, out):
         if s["ident"] == "minecraft:arrow": out.append(pk_sound(S_BOWHIT, *p))
@@ -453,15 +475,22 @@ class Mobs:
         if now - m["hit"] < HIT_COOLDOWN:
             if loot: m["queued"] = (dmg, pos)
             return
+        if self.mods:
+            e = self.mods.fire("mob_hurt", mob=self.mods.mob(eid, m), damage=dmg, by_player=loot)
+            if e.cancelled or m["dead"] or eid not in self.live: return
+            dmg = e.damage
         m["hit"], m["hp"], m["fuse"] = now, m["hp"] - dmg, None; ident, body, mood = D[m["aux"]][:3]
         self.log(f"   MOB {eid} {ident} hit for {dmg}, {max(m['hp'], 0)} health left")
         if m["hp"] <= 0:
             m["dead"] = now + 1.0; self.send(self.event(eid, DEATH))
+            if loot:
+                adv = bool(getattr(self.world(), "adv", None)); stats.add("kill", ident.split(":")[1], 1, adv)
+                if mood == "hostile": stats.add("kill", "hostile", 1, adv)
             if m["aux"] in SPLIT:
                 for s in (-0.4, 0.4): self.spawn(SPLIT[m["aux"]], m["x"] + s, m["y"], m["z"])
-            for name, lo, hi in BODY[body][2] if loot else ():
-                n = random.randint(lo, hi)
-                if n: self.drop(name, n, (math.floor(m["x"]), math.floor(m["y"]), math.floor(m["z"])))
+            drops = [(name, n) for name, lo, hi in (BODY[body][2] if loot else ()) for n in [random.randint(lo, hi)] if n]
+            if self.mods: drops = self.mods.fire("mob_death", mob=self.mods.mob(eid, m), by_player=loot, drops=drops).drops
+            for name, n in drops: self.drop(name, n, (math.floor(m["x"]), math.floor(m["y"]), math.floor(m["z"])))
             return
         dx, dz = (m["x"] - pos[0], m["z"] - pos[2]) if pos else (random.uniform(-1, 1), random.uniform(-1, 1))
         d = math.hypot(dx, dz) or 1.0; dx, dz = dx / d, dz / d

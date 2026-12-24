@@ -5,15 +5,27 @@ Everything the game sends is logged; every packet we send is logged."""
 import socket, struct, time, binascii, sys, zlib, os, json, threading, math
 MAGIC = bytes.fromhex("00ffff00fefefefefdfdfdfd12345678")
 GUID = 0x1122334455667788
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 19132
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else int(os.environ.get("MCE_BEDROCK_PORT", "19132"))
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.bind(("0.0.0.0", PORT))
+s.bind((os.environ.get("MCE_BIND", "0.0.0.0"), PORT))
 t0 = time.time()
 st = {"dseq": 0, "ridx": 0, "oidx": 0, "sid": 0, "client": None, "mtu": 1400}
 splits = {}
 os.makedirs("logs", exist_ok=True)
 
-def log(*a): print(f"[{time.time()-t0:7.2f}]", *a, flush=True)
+def _logfile():
+    """everything this window shows also goes to logs\\bedrock_last.txt; the run before it is kept as bedrock_before.txt"""
+    try:
+        d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs"); os.makedirs(d, exist_ok=True); p = os.path.join(d, "bedrock_last.txt")
+        if os.path.exists(p): os.replace(p, os.path.join(d, "bedrock_before.txt"))
+        f = open(p, "w", encoding="utf-8", buffering=1); f.write(time.strftime("started %Y-%m-%d %H:%M:%S\n")); return f
+    except OSError: return None
+LOGFILE = _logfile()
+def log(*a):
+    line = " ".join([f"[{time.time()-t0:7.2f}]", *map(str, a)]); print(line, flush=True)
+    if LOGFILE:
+        try: LOGFILE.write(line + "\n")
+        except (OSError, ValueError): pass
 def hx(b, n=64): return binascii.hexlify(b[:n]).decode() + ("..." if len(b) > n else "")
 def addr_bytes(ip, port): return b"\x04" + bytes((~int(x)) & 0xFF for x in ip.split(".")) + struct.pack(">H", port)
 
@@ -71,8 +83,9 @@ try:
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-except ImportError:
-    print("!! missing package: run  pip install cryptography"); raise
+    PACKAGE = os.environ.get("BEDROCK_OWN_CRYPT", "0") != "1"
+except ImportError: PACKAGE = False                               # the phone: phonecrypt.py does the same with what is there
+if not PACKAGE: import phonecrypt
 CIPHER = os.environ.get("BEDROCK_CIPHER", "cfb8").lower()      # ctr | cfb8
 ENCRYPT = os.environ.get("BEDROCK_ENCRYPT", "1") != "0"
 enc = {"on": False, "sendctr": 0, "recvctr": 0}
@@ -86,21 +99,23 @@ def make_handshake_packet(login_pkt):
     cl = struct.unpack("<I", login_pkt[i:i+4])[0]
     chain = json.loads(login_pkt[i+4:i+4+cl])["chain"]
     hdr = json.loads(b64u_dec(chain[0].split(".")[0]))
-    client_pub = serialization.load_der_public_key(base64.b64decode(hdr["x5u"]))
-    priv = ec.generate_private_key(ec.SECP384R1())
-    pub_der = priv.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    if PACKAGE: client_pub = serialization.load_der_public_key(base64.b64decode(hdr["x5u"]))
+    priv = ec.generate_private_key(ec.SECP384R1()) if PACKAGE else phonecrypt.Key()
+    pub_der = priv.public() if not PACKAGE else priv.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
     salt = os.urandom(16)
     h = b64u(json.dumps({"alg": "ES384", "x5u": base64.b64encode(pub_der).decode()}, separators=(",", ":")).encode())
     p = b64u(json.dumps({"salt": base64.b64encode(salt).decode()}, separators=(",", ":")).encode())
-    r, sv = decode_dss_signature(priv.sign((h + "." + p).encode(), ec.ECDSA(hashes.SHA384())))
-    jwt = h + "." + p + "." + b64u(r.to_bytes(48, "big") + sv.to_bytes(48, "big"))
-    shared = priv.exchange(ec.ECDH(), client_pub)
+    if PACKAGE:
+        r, sv = decode_dss_signature(priv.sign((h + "." + p).encode(), ec.ECDSA(hashes.SHA384())))
+        sig = r.to_bytes(48, "big") + sv.to_bytes(48, "big"); shared = priv.exchange(ec.ECDH(), client_pub)
+    else: sig = priv.sign((h + "." + p).encode()); shared = priv.shared(base64.b64decode(hdr["x5u"]))
+    jwt = h + "." + p + "." + b64u(sig)
     key = hashlib.sha256(salt + shared).digest()
     iv = key[:12] + b"\x00\x00\x00\x02" if CIPHER == "ctr" else key[:16]
-    mode = (lambda: modes.CTR(iv)) if CIPHER == "ctr" else (lambda: modes.CFB8(iv))
+    mode = (lambda: modes.CTR(iv)) if CIPHER == "ctr" else (lambda: modes.CFB8(iv))      # only used with the package
     enc["key"] = key
-    enc["enc"] = Cipher(algorithms.AES(key), mode()).encryptor()
-    enc["dec"] = Cipher(algorithms.AES(key), mode()).decryptor()
+    enc["enc"] = Cipher(algorithms.AES(key), mode()).encryptor() if PACKAGE else phonecrypt.Aes(key, iv, True, CIPHER == "ctr")
+    enc["dec"] = Cipher(algorithms.AES(key), mode()).decryptor() if PACKAGE else phonecrypt.Aes(key, iv, False, CIPHER == "ctr")
     log(f"   encryption prepared (cipher={CIPHER}); client key {hdr['x5u'][:24]}...")
     return b"\x03" + wr_string(jwt)
 
@@ -888,6 +903,7 @@ def send_world(requested):
             send_game(pk_play_status(3))      # 3 = player spawn
             if HURT_ON: LIFE["on"] = True; send_game(pk_health())
             if MOBS_ON and TERRAIN and WORLD.plate: MOBS.schedule()
+            mods_join()
             if CHANGE_DIM in DIMS and CHANGE_DIM != "overworld":
                 threading.Timer(CHANGE_DELAY, lambda: change_dimension(CHANGE_DIM)).start()
             if SEND_INV:
@@ -925,14 +941,15 @@ except Exception: pass
 
 # ---- buildplates (plates.py): the backend writes which plate was opened, it is loaded when the game logs in ----
 import plates
-import mobs
+import mobs, mods, stats
+MODS = mods.Loader(log)                                          # 24 Dec: mods (mods.py, folder ..\mods)
 MOBS_ON = os.environ.get("BEDROCK_MOBS", "1") != "0"
 mobs.META = os.environ.get("BEDROCK_MOB_META", "1") != "0"
 MOBS = mobs.Mobs(lambda *p: send_game(*p), log, lambda: WORLD, terrain.H,
                  event=lambda eid, ev: pk_actor_event(eid, ev), drop=lambda name, n, pos: drop_item(name, n, pos),
                  player=lambda: PLAYER["pos"] if time.time() - PLAYER.get("t", 0) < 1.5 else None,      # phone went quiet (paused, closed): nobody to attack
                  hurt_player=lambda *a: hurt_player(*a), hold=lambda eid, iid: b"\x1f" + wr_varint(eid) + pk_item(iid, 0, 1) + b"\x00\x00\x00",      # MobEquipment: item in the mob's hand
-                 give=lambda key: give_item(key, 1), effect=lambda ev, x, y, z, data: pk_level_event(ev, x, y, z, data))
+                 give=lambda key: give_item(key, 1), effect=lambda ev, x, y, z, data: pk_level_event(ev, x, y, z, data), mods=MODS)
 # ---- doors, levers, redstone (interact.py) ----
 import interact
 def rs_apply(cells):
@@ -1006,11 +1023,19 @@ def health_test(now):
 def hurt_player(kind, dmg, pos, cause):
     now = time.time()
     if HEALTH_TEST or not HURT_ON or LIFE["out"] or now - LIFE["hit"] < 0.5: return
-    LIFE["hit"] = now; left = LIFE["hp"] - dmg
+    e = MODS.fire("player_hurt", player=MODS.player(), damage=dmg, by=kind, pos=pos)
+    if e.cancelled or e.damage <= 0: return
+    dmg = e.damage; LIFE["hit"] = now; left = LIFE["hp"] - dmg
     log(f"   PLAYER hit for {dmg} by mob type {kind}, {max(left, 0):.0f} health left")
     send_game(wr_varint(0x90) + wr_varint_s(kind) + wr_varint_s(cause) + struct.pack("<4f", dmg, *pos)); set_health(left)
-    if left <= 0 and DEATH_SCREEN: LIFE["out"] = now + 4; log("   PLAYER died -> death screen, back to the map"); start_leaving(2); return
+    if left <= 0: MODS.fire("player_death", player=MODS.player(), by=kind)
+    if left <= 0 and DEATH_SCREEN: LIFE["out"] = now + 4; log("   PLAYER died -> death screen, back to the map"); adventure_over(); start_leaving(2); return
     if left <= 0: LIFE["out"] = now + 4; MOBS.calm = now + 20; log("   PLAYER knocked out: health comes back in 4 s, hostile mobs leave you alone for 20 s")
+def adventure_over():
+    """died in an adventure: nothing is lost, but the place is gone"""
+    if not getattr(WORLD, "adv", None): return
+    try: import adventures; adventures.end("died"); log("   ADVENTURE over, it leaves the map")
+    except Exception as ex: log(f"   adventure not ended: {ex!r}")
 def life_tick():
     now = time.time()
     if not LIFE["on"]: return
@@ -1033,19 +1058,23 @@ def load_plate():
     e = plates.active(); size = int(e["size"]); terrain.DIM = e["type"]
     w = terrain.World(int(e["seed"]), (-(size // 2), -(size // 2), size), PLATE_Y, RULER, HM_FULL)
     w.style = e.get("style", "mixed") if e.get("gen") == 2 and e["type"] == "overworld" else None
-    w.load_edits(plates.save_path(e)); WORLD = w
+    w.adv = e.get("adv"); w.load_edits(plates.save_path(e)); WORLD = w
+    if w.adv and not os.path.exists(os.path.splitext(plates.save_path(e))[0] + ".mobs.json"):                  # first visit: the guards go into the mob file, the mob code takes them from there
+        import advgen; g = advgen.of(w).guards(w.get_block); json.dump(g, open(os.path.splitext(plates.save_path(e))[0] + ".mobs.json", "w")); log(f"   ADVENTURE {w.adv['rarity']} {w.adv['kind']}: {len(g)} mobs")
     phys.clear(); falling.clear(); liq_q.clear(); liq_dirty.clear(); MOBS.open(e["type"], os.path.splitext(plates.save_path(e))[0] + ".mobs.json"); RS.load([(c, v[0]) for c, v in w.edits.items()])
     CHESTS.load(os.path.splitext(plates.save_path(e))[0] + ".chests.json"); w.actors = containers.BLOCK_ACTOR
     if w.style:                                                          # dungeon chests are filled once, the first time the plate is opened
         import worldgen2
+        filled = worldgen2.of(w).fill() if w.adv else None
         for cell in worldgen2.of(w).loot_cells():
-            if cell not in CHESTS.data and cell not in w.edits: CHESTS.data[cell] = worldgen2.loot(w.seed, cell); CHESTS.save(); log(f"   DUNGEON chest filled at {cell}")
+            if cell not in CHESTS.data and cell not in w.edits: CHESTS.data[cell] = filled[cell] if filled else worldgen2.loot(w.seed, cell); CHESTS.save(); log(f"   DUNGEON chest filled at {cell}")
+    MODS.fire("plate_open")
     log(f"   PLATE {e['key']}: {size}x{size} {e['type']} seed {e['seed']}, {len(w.edits)} saved block changes")
 
 def _autosave():
     while True:
         time.sleep(1)
-        try: WORLD.flush_edits()
+        try: WORLD.flush_edits(); stats.flush()
         except Exception as ex: log(f"   plate save failed: {ex!r}")
 threading.Thread(target=_autosave, daemon=True).start()
 
@@ -1285,6 +1314,7 @@ def break_stop(reason):
 def break_finish():
     c = brk["cur"]; brk["cur"] = None
     x, y, z = c["pos"]
+    if not mods_break(x, y, z, c["id"], 0): crack_stop(x, y, z); return
     log(f"   BREAK done ({x},{y},{z}) block {c['id']}")
     edit_block(x, y, z, 0)                                       # particles + UpdateBlock first, then the cracks are cleared
     crack_stop(x, y, z)
@@ -1522,7 +1552,7 @@ if itemdefs.FULL:           # 13 Dec: hardness, tool rules, tool ids and drops o
 # ---- DROPFX (22 Dec): the dropped item flies from the broken block to the player. Uses 0x88 (int32 itemId, int32 aux, vec3 from, vec3 to, actor id;
 # fixed 9-tick straight flight). The old 0x87 version crashed the client with a block id. BEDROCK_DROPFX=0 turns it off.
 DROPFX = os.environ.get("BEDROCK_DROPFX", "1") == "1"
-DROP_ITEM_IDS = {"reeds": 338, "muttonraw": 423, "rabbit": 411, "rabbit_hide": 415, "rotten_flesh": 367, "bone": 352, "arrow": 262, "gunpowder": 289, "string": 287, "spider_eye": 375,
+DROP_ITEM_IDS = {**{"adventure_crystal_" + n: 2263 + i for i, n in enumerate(("common", "uncommon", "rare", "epic", "legendary"))}, "reeds": 338, "muttonraw": 423, "rabbit": 411, "rabbit_hide": 415, "rotten_flesh": 367, "bone": 352, "arrow": 262, "gunpowder": 289, "string": 287, "spider_eye": 375,
                  "slime_ball": 341, "salmon": 460, "fish": 349, "iron_ingot": 265, "sugar": 353, "porkchop": 319, "beef": 363, "chicken": 365, "feather": 288, "leather": 334, "apple": 260, "coal": 263, "diamond": 264, "stick": 280, "wheat_seeds": 295, "flint": 318, "redstone": 331, "snowball": 332,
                  "clay_ball": 337, "book": 340, "glowstone_dust": 348, "dye": 351, "melon": 360, "emerald": 388, "quartz": 406, "prismarine_crystals": 422}
 DROPFX_DOWN = float(os.environ.get("BEDROCK_DROPFX_DOWN", "6"))   # blocks below the camera where the flight ends
@@ -1537,6 +1567,13 @@ def dropfx(x, y, z, key):
 
 def give_drop(bid, held, pos=None):
     if not DROPS_ON: return
+    r = drop_rule(bid, held); e = MODS.fire("block_drops", player=MODS.player(), block=bid, variant=LAST_META[0], tool=held, pos=pos, drops=[r] if r else [])
+    for name, cnt in e.drops:
+        if itemdefs_known(name): drop_item(name, int(cnt), pos)
+        else: log(f"   MODS: no item called {name!r}, not dropped")
+def itemdefs_known(name):
+    import game_state; return name in game_state.ITEM_ID or name in {v for v in interact.DROPS.values()}
+def drop_rule(bid, held):
     if bid in interact.DROPS: r = (interact.DROPS[bid], 1); name, cnt = r
     elif itemdefs.FULL:
         tool, tier = TOOL_OF.get(held, (None, 0))
@@ -1551,7 +1588,7 @@ def give_drop(bid, held, pos=None):
         name, needs_pick = DROPS[bid]; cnt = 1
         tool, mult = TOOL_OF.get(held, (None, 0))
         if needs_pick and (tool != "pickaxe" or mult < needs_pick): log(f"   block {bid} needs a pickaxe of tier {needs_pick} or better -> no drop"); return
-    drop_item(name, cnt, pos)
+    return name, cnt
 
 # ---- item drops you can see (22 Dec): a real item entity (AddItemActor 0x0f, read 0334e90c: varint64 id | uvarint64 id | item | vec3 pos | vec3 motion |
 # metadata | bool). It falls, waits, then flies to the player; it goes into the inventory when it arrives. BEDROCK_DROPMODE=fly = the old quick flight.
@@ -1611,8 +1648,9 @@ def check_eaten(iid, count, slot):
     except (OSError, ValueError, IndexError): return
     name = itemdefs.split(key)[0]
     if name not in itemdefs.FOOD: return
-    heal = itemdefs.FOOD_HEAL.get(name, 1); log(f"   PLAYER ate {name}: +{heal} health"); consume_held()
+    heal = itemdefs.FOOD_HEAL.get(name, 1); log(f"   PLAYER ate {name}: +{heal} health"); consume_held(); stats.add("eat", name, 1, bool(getattr(WORLD, "adv", None)))
     if HURT_ON and not LIFE["out"]: set_health(LIFE["hp"] + heal)
+    MODS.fire("player_eat", player=MODS.player(), item=name, healed=heal)
 
 HB_SLOTS, HB_STACK = 7, 64
 def to_hotbar(sv, name, cnt):
@@ -1626,15 +1664,17 @@ def to_hotbar(sv, name, cnt):
     for h in hb:
         if h and h["id"] == iid and left > 0: k = min(left, max(0, top - h["count"])); h["count"] += k; left -= k
     for s in range(HB_SLOTS):
-        if left > 0 and not hb[s] and not name.startswith("spawn_egg"): k = min(left, top); hb[s] = {"count": k, "id": iid, "instanceId": None}; left -= k
+        if left > 0 and not hb[s] and not name.startswith(("spawn_egg", "adventure_crystal")): k = min(left, top); hb[s] = {"count": k, "id": iid, "instanceId": None}; left -= k
     sv["hotbar"] = hb; return cnt - left
-def give_item(name, cnt, tell=True):
+def give_item(name, cnt, tell=True, count=True):
     try:
         import game_state
         sv = game_state.load(); o = game_state.owned(sv); o[name] = o.get(name, 0) + cnt; sv["owned"] = o; n_hb = to_hotbar(sv, name, cnt)
         tmp = SAVE_PATH + ".tmp"; json.dump(sv, open(tmp, "w", encoding="utf-8"), indent=1); os.replace(tmp, SAVE_PATH)
         if tell: send_game(pk_genoa_inventory())
-        log(f"   DROP +{cnt} {name} (now {o[name]} in total, {n_hb} into the hotbar)"); return True
+        log(f"   DROP +{cnt} {name} (now {o[name]} in total, {n_hb} into the hotbar)")
+        if count: stats.add("get", name, cnt, bool(getattr(WORLD, "adv", None)))
+        return True
     except Exception as e: log(f"   drop failed: {e!r}"); return False
 
 BREAK_MODE = os.environ.get("BEDROCK_BREAK_MODE", "server")   # client = the client counted the damage itself (catalog health/blockDamage) -> break on the first action=2; server = our own HIT timer
@@ -1646,6 +1686,7 @@ def do_break(x, y, z, held=0):
         if cur == 0 or y == WORLD.y0 or not in_plate(x, y, z): log("   nothing to break (air / floor / outside)"); return
         if HARD.get(cur, DEFAULT_HARD) < 0: log(f"   block {cur} cannot be broken"); return
         taps_on["n"] = taps_on["n"] + 1 if taps_on["pos"] == (x, y, z) else 1; taps_on["pos"] = (x, y, z)
+        if not mods_break(x, y, z, cur, held): taps_on["pos"] = None; resend_block(x, y, z); return
         log(f"   CLIENT BREAK ({x},{y},{z}) block {cur} held={held}: break message #{taps_on['n']} for this block, swings so far {STATS['animate']}")
         edit_block(x, y, z, 0); taps_on["pos"] = None; give_drop(cur, held, (x, y, z)); return
     return do_break_server(x, y, z, held)
@@ -1685,7 +1726,9 @@ def do_break_server(x, y, z, held=0):
     if GPK_HIT: gpk_send(pk_gpk_hit(x, y, z), f"BlockHitNoDamage 0x95 ({x},{y},{z})")
     log(f"   HIT ({x},{y},{z}) block {cur} held={held} needs {T:.2f}s -> {min(hit['prog'], 1.0) * 100:.0f}%")
     if hit["prog"] >= 1.0:
-        hit.update(pos=None, prog=0.0); edit_block(x, y, z, 0); crack_stop(x, y, z); give_drop(cur, held, (x, y, z))
+        hit.update(pos=None, prog=0.0)
+        if not mods_break(x, y, z, cur, held): crack_stop(x, y, z); return
+        edit_block(x, y, z, 0); crack_stop(x, y, z); give_drop(cur, held, (x, y, z))
         if GPK_DESTROY: gpk_send(pk_gpk_destroy(x, y, z, cur), f"BlockDestroy 0x8d ({x},{y},{z})")
     else: crack_progress(x, y, z, hit["prog"])
 
@@ -1745,7 +1788,7 @@ def place_mob(aux, x, y, z, face):
     dx, dy, dz = FACE_OFF.get(face, (0, 1, 0)); tx, ty, tz = x + dx, y + dy, z + dz
     if not in_plate(tx, ty, tz): log("   outside the plate -> mob not placed"); return
     if WORLD.get_block(tx, ty, tz) not in mobs.SOFT | mobs.WATER: log("   no room there -> mob not placed"); return
-    if consume_held(): MOBS.place(aux, tx, ty, tz)
+    if consume_held() and not MOBS.place(aux, tx, ty, tz): give_item(mobs.item_key(aux), 1, count=False)      # did not appear (a mod said no): the item comes back
 
 PLACE_ITEM = dict(interact.DOOR_ITEM, redstone=interact.WIRE)      # items that turn into another block
 def held_name(ev):
@@ -1759,12 +1802,15 @@ def place_special(name, x, y, z, face):
     """doors (two blocks) and redstone dust"""
     dx, dy, dz = FACE_OFF.get(face, (0, 1, 0)); t = (x + dx, y + dy, z + dz); bid = PLACE_ITEM[name]; up = (t[0], t[1] + 1, t[2])
     if not in_plate(*t) or WORLD.get_block(*t) not in REPLACEABLE or not RS.solid((t[0], t[1] - 1, t[2])): log(f"   no room or no ground for {name}"); return
+    if not mods_place(*t, bid, 0): return
     if bid not in interact.DOORS:
-        if consume_held(): edit_block(*t, bid)
+        if consume_held(): edit_block(*t, bid); stats.add("place", name)
         return
     if not in_plate(*up) or WORLD.get_block(*up) not in REPLACEABLE: log("   no room for a door"); return
-    if consume_held(): d = (interact.heading(PLAYER.get("yaw") or 0.0) + 1) & 3; edit_block(*t, bid, d); edit_block(*up, bid, 8)
+    if consume_held(): d = (interact.heading(PLAYER.get("yaw") or 0.0) + 1) & 3; edit_block(*t, bid, d); edit_block(*up, bid, 8); stats.add("place", name)
 
+def held_key():
+    n = (itemdefs.BLOCK.get(HELD["block"]) or {"name": "?"})["name"]; k = itemdefs.key(n, HELD.get("aux", 0) or 0); return k if k in itemdefs.ITEMS else n
 def place_meta(bid, aux, face):
     """meta the placed block gets: the item's aux (wool colour, planks type...) plus the bits that depend on the clicked face"""
     m = interact.place_meta(bid, aux, face, PLAYER.get("yaw") or 0.0, HELD.get("high", False), PLAYER.get("pitch") or 0.0)
@@ -1785,7 +1831,9 @@ def do_place(x, y, z, face):
     if WORLD.get_block(tx, ty, tz) in REPLACEABLE:
         if not HELD["block"] and not PLACE_DEFAULT: log("   no block selected in the hotbar -> nothing placed"); return
         if not can_edit(tx, ty, tz): log(f"   ({tx},{ty},{tz}) is outside the plate -> nothing placed, nothing consumed"); return
+        if not mods_place(tx, ty, tz, HELD["block"] or PLACE_ID, HELD.get("aux", 0)): return
         if HELD["block"] and not consume_held(): return
+        if HELD["block"]: stats.add("place", held_key())
         edit_block(tx, ty, tz, HELD["block"] or PLACE_ID, place_meta(HELD["block"], HELD.get("aux", 0), face) if HELD["block"] else PLACE_META)
     else: log(f"   target ({tx},{ty},{tz}) is not air -> no placement")
 
@@ -1882,6 +1930,7 @@ def tick_input(force=False):
             c["prog"] = time.time(); crack_progress(*c["pos"], (time.time() - c["start"]) / c["dur"])
     phys_run()
     MOBS.tick(); life_tick()
+    if LIFE["on"]: MODS.tick()
     if drops: drops_tick()
     if CHESTS.open_now: CHESTS.tick()
     if LIFE["on"]: RS.tick({(math.floor(m["x"]), math.floor(m["y"] + 0.01), math.floor(m["z"])) for m in MOBS.live.values()})
@@ -1922,7 +1971,7 @@ def pk_genoa_disconnect():
 def start_leaving(reason=1):
     if LEAVE["at"]: return
     log("   player wants to leave the plate -> saving and letting go" if reason == 1 else "   ending the visit: player died")
-    LEAVE["at"] = time.time() + LEAVE_DELAY; LIFE["on"] = False; end_knockout()
+    mods_left(); LEAVE["at"] = time.time() + LEAVE_DELAY; LIFE["on"] = False; end_knockout()
     try: drops_flush(); MOBS.reset(); WORLD.flush_edits() if WORLD.save_file else None
     except Exception as e: log(f"   save on leave failed: {e!r}")
     send_game(pk_disconnect_start(reason))
@@ -1997,7 +2046,7 @@ def handle_payload(p, dst):
     elif pid == 0x00:
         send_reliable(b"\x03" + p[1:9] + struct.pack(">Q", int((time.time() - t0) * 1000)))
     elif pid == 0x13: log("RakNet: client new incoming connection")
-    elif pid == 0x15: (log("RakNet: client DISCONNECT"), drops_flush(), MOBS.reset(), LIFE.update(on=False), end_knockout())
+    elif pid == 0x15: (log("RakNet: client DISCONNECT"), mods_left(), drops_flush(), MOBS.reset(), LIFE.update(on=False), end_knockout())
     elif pid == 0xfe: on_game_frame(p)
     else: log(f"   frame id=0x{pid:02x} {hx(p)}")
 
@@ -2040,9 +2089,53 @@ def parse_frames(d, dst):
         if rel in (3, 7) and oi is not None: deliver_ordered(chan, oi, full, dst)
         else: handle_payload(full, dst)
 
+# ---------- mods: everything they can reach goes through this list ----------
+JOINED = {"on": False}
+def mods_join():
+    if not JOINED["on"]: JOINED["on"] = True; MODS.fire("player_join", player=MODS.player())
+def mods_left():
+    if JOINED["on"]: JOINED["on"] = False; MODS.fire("player_leave", player=MODS.player()); MODS.save()
+def mods_break(x, y, z, bid, held):
+    ok = not MODS.fire("block_break", player=MODS.player(), pos=(x, y, z), block=bid, variant=get_meta(x, y, z), tool=held).cancelled
+    if not ok: log("   a mod said no: the block stays")
+    return ok
+def mods_place(x, y, z, bid, aux):
+    ok = not MODS.fire("block_place", player=MODS.player(), pos=(x, y, z), block=bid, variant=aux).cancelled
+    if not ok: log("   a mod said no: nothing placed, nothing used up"); send_block(x, y, z, WORLD.get_block(x, y, z), get_meta(x, y, z))
+    return ok
+def resend_block(x, y, z): send_block(x, y, z, WORLD.get_block(x, y, z), get_meta(x, y, z))
+def _mods_item(name):
+    if not itemdefs_known(name): raise ValueError(f"no item called {name!r} (all names: mods\\ITEMS.txt)")
+def _mods_set(x, y, z, bid, meta):
+    if LIFE["on"]: edit_block(x, y, z, bid, meta, particles=False)
+    else: WORLD.set_block(x, y, z, bid, meta)                     # nobody in there yet: the change is in the chunks that get sent
+def _mods_spawn(what, x, y, z):
+    aux = what if isinstance(what, int) else mobs.BY_ID.get(what if ":" in what else "minecraft:" + what, mobs.BY_ID.get("genoa:" + what))
+    if aux not in mobs.D: raise ValueError(f"no mob called {what!r} (all names: mods\\ITEMS.txt)")
+    return MOBS.spawn(aux, x, y, z)
+def _mods_remove(eid):
+    if MOBS.live.pop(eid, None): send_game(mobs.pk_remove(eid))
+def _mods_info():
+    e = plates.active(); a = getattr(WORLD, "adv", None)
+    return {"key": e["key"], "kind": e["type"], "style": getattr(WORLD, "style", None), "size": int(e["size"]), "seed": int(e["seed"]), "adventure": a["kind"] if a else None}
+MODS.start(players=lambda: [1] if JOINED["on"] else [], player_pos=lambda i: PLAYER["pos"], player_health=lambda i: LIFE["hp"], check_item=_mods_item,
+           give=lambda i, name, n: give_item(name, n, count=False), set_health=lambda i, hp: set_health(hp), hurt=lambda i, n: hurt_player(0, n, PLAYER["pos"] or (0, 0, 0), 0),
+           mobs=lambda: list(MOBS.live.items()), mob_name=lambda aux: mobs.D[aux][0], mob_lives=lambda i, m: MOBS.live.get(i) is m, mob_hurt=lambda i, m, n: MOBS.hurt(i, m, n, None, loot=True),
+           mob_remove=_mods_remove, spawn=_mods_spawn, inside=in_plate, get=lambda x, y, z: (WORLD.get_block(x, y, z), get_meta(x, y, z)), set=_mods_set,
+           drop=lambda name, n, pos: drop_item(name, n, pos), world_info=_mods_info)
+
 log(f"bedrock_server listening on UDP {PORT}")
+AUTOSAVE = {"at": 0.0, "wait": 1.0}
+def autosave():
+    """every change to a plate is on the disk about a second later (it used to be written only on leaving)"""
+    t = time.time()
+    if t < AUTOSAVE["at"] or not (WORLD.dirty and WORLD.save_file): return
+    try: WORLD.flush_edits()
+    except OSError as e: WORLD.dirty = True; log(f"   autosave failed: {e!r}")
+    n = time.time(); AUTOSAVE["at"] = n + max(1.0, (n - t) * 20)      # a plate with very many changes takes longer to write: then a bit less often
 s.settimeout(0.04)
 while True:
+    autosave()
     try: data, dst = s.recvfrom(8192)
     except socket.timeout:
         if st.get("client"):

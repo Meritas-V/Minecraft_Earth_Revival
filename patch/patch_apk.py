@@ -209,13 +209,29 @@ ARROW_PATCHES = [
 ]
 ARROW_TRAIL = "--arrow-trail" in sys.argv
 
+# --big-tappables: UpdateSpawningActiveLocations @0x284a958 gives everything that stands on the map (tappables, crystal places) the size 2.007 in all three directions. Make it 3.19.
+TAPPABLE_PATCHES = [
+    (0x274a9b0, [0x72A8000D], [0x72A8098D], "map models @0x284a9b0: size x and y 2.0 -> 3.2 [--big-tappables]"),
+    (0x274aca0, [0x72A80008], [0x72A80988], "map models @0x284aca0: size z 2.0 -> 3.2 [--big-tappables]"),
+]
+BIG_TAPPABLES = "--big-tappables" in sys.argv
+
+# Goes with --own-code (native\\map_look.c has buildings of three heights): the map tile mesh 0x27f6d30 also makes a second mesh, only from ground that is exactly as high as the highest one.
+# Now everything higher than (highest * highest) counts: 0.0039 lies between the ground (0.0031) and the houses (0.023).
+_T = lambda a, ne, lt: (a - 0x100000, [0x1E202108, ne[0], 0xBD40028E, 0x1E2821C0, ne[1]], [0xBD40028E, 0x1E28091F, 0x1E3F21C0, 0xD503201F, lt], f"map tile mesh @{a:#x}: all buildings in the second mesh, not only the highest [--own-code]")
+HOUSE_PATCHES = [
+    _T(0x27f76f8, (0x54001D6D, 0x54001D01), 0x54001D0B),
+    _T(0x27f7880, (0x5400112D, 0x540010C1), 0x540010CB),
+    _T(0x27f79f4, (0x5400058D, 0x54000521), 0x5400052B),
+]
+
 # DEBUG PROBE --brk=<ghidra addr>[,<addr>...]: overwrite the instruction at that ghidra address with 'brk #0' (hard crash). The app dying proves the instruction is reached.
 BRK_ADDRS = [int(a, 16) for arg in sys.argv if arg.startswith("--brk=") for a in arg[6:].split(",") if a]
 
 
 def apply_code_patches(data):
     data = bytearray(data)
-    for off, old, new, note in CODE_PATCHES + (OPTIONAL_PATCHES if CLAMP_MODE else []) + (CRACK_PATCHES if CRACK_TICK else []) + (CRACK_VIS_PATCHES if CRACK_VIS else []) + (CRACK_EVT_PATCHES if CRACK_EVT else []) + (HAND_PATCHES if HAND_FORCE else []) + (AR_PATCHES if AR_KEEP else []) + (MAP_PATCHES if BACK_TO_MAP else []) + (BLOCK_PATCHES if ALL_BLOCKS else []) + (ARROW_PATCHES if ARROW_TRAIL else []):
+    for off, old, new, note in CODE_PATCHES + (OPTIONAL_PATCHES if CLAMP_MODE else []) + (CRACK_PATCHES if CRACK_TICK else []) + (CRACK_VIS_PATCHES if CRACK_VIS else []) + (CRACK_EVT_PATCHES if CRACK_EVT else []) + (HAND_PATCHES if HAND_FORCE else []) + (AR_PATCHES if AR_KEEP else []) + (MAP_PATCHES if BACK_TO_MAP else []) + (BLOCK_PATCHES if ALL_BLOCKS else []) + (ARROW_PATCHES if ARROW_TRAIL else []) + (TAPPABLE_PATCHES if BIG_TAPPABLES else []) + (HOUSE_PATCHES if "--own-code" in sys.argv else []):
         cur = struct.unpack_from("<%dI" % len(old), data, off)
         if list(cur) != old:
             sys.exit(f"code patch at {off:#x} does not match the expected original bytes ({note})")
@@ -260,6 +276,28 @@ def apply_playfab_redirect(data, ip):
     return bytes(data)
 
 
+# ---- 24 Dec: the store asks two catalog servers (--store points both at mock_server.py, port 8084) ----
+# PlayFab catalog: buildTitleUrl @ ghidra 022cec8c glues "https://" + title + ".playfabapi.com/" -> takes our "http://<ip>:8084/pf/" from the gap above instead.
+# Xbox catalog: "https://xforge.xboxlive.com/" (28 characters, the code copies exactly 28) -> "http://<ip>:8084/x/", filled up to 28.
+STORE = "--store" in sys.argv
+STORE_SITE, STORE_XF = 0x21CECA0, 0x511A756
+
+
+def apply_store_redirect(data, ip):
+    if not STORE:
+        return data
+    data = bytearray(data); old = struct.unpack_from("<2I", data, STORE_SITE)
+    if old != (_adrp(0, STORE_SITE, 0x5181000), 0x91000000 | (0x4D1 << 10)) or not data[PF_STR_OFF:].startswith(f"http://{ip}:8084/pf/".encode()[:7]):
+        sys.exit("store redirect: bytes at %#x are not the expected adrp/add (%s)" % (STORE_SITE, [hex(x) for x in old]))
+    struct.pack_into("<2I", data, STORE_SITE, _adrp(0, STORE_SITE, PF_STR_OFF), 0x91000000 | ((PF_STR_OFF & 0xFFF) << 10))
+    xf, new = b"https://xforge.xboxlive.com/\0", f"http://{ip}:8084/".encode(); pad = 28 - len(new)
+    if data[STORE_XF:STORE_XF + 29] != xf or data.count(xf) != 1 or pad < 0:
+        sys.exit("store redirect: the Xbox catalog address is not where it should be, or the IP is too long")
+    data[STORE_XF:STORE_XF + 28] = new + (b"x" * (pad - 1) + b"/" if pad else b"")
+    print("  store: both catalog servers -> port 8084 [EXPERIMENT --store]")
+    return bytes(data)
+
+
 # ---- build #10: register the sunset screens in genoa_base/ui/_ui_defs.json ----
 # The APK ships ui/sunset_overlay_screen.json and ui/sunset_shutdown_screen.json (and lists them in contents.json) but
 # _ui_defs.json does not load them, so createUIScene() finds no definition -> NULL root control -> crashes (#5, #6).
@@ -270,13 +308,29 @@ UI_DEFS = "assets/resource_packs/genoa_base/ui/_ui_defs.json"
 # The game looks a texture up in every pack it has loaded, and the downloaded pack simply does not contain these.
 BASE_PACK = "assets/resource_packs/genoa_base/"
 ICONS = sorted((Path(__file__).resolve().parent / "icons").glob("*.png"))
+UI_ICONS = sorted((Path(__file__).resolve().parent / "icons_ui").glob("*.png"))                 # our own menu pictures -> textures/ui (make_pencil.py)
 
 
 def patch_contents(data):
     """the base pack lists its files in contents.json"""
     c = json.loads(data.decode("utf-8-sig")); have = {e["path"] for e in c["content"]}
     c["content"] += [{"path": f"textures/ui/items/{p.name}"} for p in ICONS if f"textures/ui/items/{p.name}" not in have]
+    c["content"] += [{"path": f"textures/ui/{p.name}"} for p in UI_ICONS if f"textures/ui/{p.name}" not in have]
     return json.dumps(c, indent=4).encode("utf-8")
+
+
+# --no-timer: crystals have no time limit on our server, so the texts say so. The ring around the clock stays full, because the end date is far away.
+NO_TIMER = "--no-timer" in sys.argv
+TIMER_TEXT = {"adventure.crystals.duration": "No time limit", "adventure.tool_tip.time_remaining_description": "No rush! This Adventure stays until you die in it or start another one.",
+              "adventure.crystals.modal.alreadyActive.body": "You already have an active Adventure. Do you want to leave it for good and start a new one?"}
+def patch_lang(data):
+    out, n = [], 0
+    for ln in data.split(b"\n"):
+        k = ln.split(b"=", 1)[0].decode("utf-8", "replace")
+        if k in TIMER_TEXT: ln = (k + "=" + TIMER_TEXT[k]).encode() + (b"\r" if ln.endswith(b"\r") else b""); n += 1
+        out.append(ln)
+    if n != len(TIMER_TEXT): sys.exit(f"--no-timer: {n} of {len(TIMER_TEXT)} texts found")
+    return b"\n".join(out)
 
 
 def patch_ui_defs(data):
@@ -397,6 +451,63 @@ def patch_manifest_debuggable(data):
     sys.exit("manifest: <application> not found")
 
 
+# ---- 24 Dec: own C/C++ code in the app (native\\*.c -> native\\build.py -> patch\\own\\libearth.so) ----
+# libgenoa's own name entry (SONAME, "libgenoa.so") becomes a "needs" entry for "libearth.so", so Android loads our file before the game's first line runs.
+OWN_CODE = "--own-code" in sys.argv
+OWN_LIB = Path(__file__).resolve().parent / "own" / "libearth.so"
+OWN_ENTRY, OWN_NAME = 106217888, 0x6cf9c4
+
+
+def apply_own_code(data):
+    if not OWN_CODE:
+        return data
+    if not OWN_LIB.exists():
+        sys.exit(f"{OWN_LIB} is missing (python native\\build.py makes it)")
+    data = bytearray(data)
+    if struct.unpack_from("<Q", data, OWN_ENTRY)[0] != 14 or data[OWN_NAME:OWN_NAME + 12] != b"libgenoa.so\0" or data.count(b"libgenoa.so\0") != 1:
+        sys.exit("own code: libgenoa.so does not have the expected bytes")
+    struct.pack_into("<Q", data, OWN_ENTRY, 1)
+    data[OWN_NAME:OWN_NAME + 11] = b"libearth.so"
+    print("  own code: the game now loads libearth.so first [EXPERIMENT --own-code]")
+    return bytes(data)
+
+
+# --store: the game's own tab bar asks "are there tabs?" once, before the page is there, and stays hidden. This bar is fixed: same order and names as TABS in server\\store.py.
+STORE_UI = BASE_PACK + "ui/genoa_store.json"
+STORE_TABS = [("Lands", "tree"), ("Wonky", "creeper_head"), ("Small", "buildplate"), ("Big", "all"), ("Huge", "construction")]
+def patch_store_ui(data):
+    t = data.decode("utf-8-sig"); old = '"tabs@genoa_store.tab_factory": {}'; mark = '"tab_name_panel": {'
+    if t.count(old) != 1 or t.count(mark) != 1:
+        sys.exit("store tabs: genoa_store.json is not the expected file")
+    coll = {"binding_collection_name": "tab_collection"}
+    icon = {"type": "image", "layer": 2, "size": [20, 20], "offset": [0, 4], "anchor_from": "top_middle", "anchor_to": "top_middle", "texture": "$mce_tab_icon"}
+    text = {"type": "label", "layer": 2, "offset": [0, -4], "anchor_from": "bottom_middle", "anchor_to": "bottom_middle", "text": "$mce_tab_text", "font_type": "MinecraftSeven", "override_height": 14}
+    chosen = {"type": "image", "layer": 1, "size": ["100%", "100%"], "texture": "textures/ui/9_slice/label_simple", "alpha": 0.6,
+              "bindings": [{"binding_name": "#tab_active", "binding_name_override": "#visible", "binding_type": "collection", **coll, "binding_condition": "always"}]}
+    # the same kind of button as the price buttons
+    new = {"mce_tab_content": {"type": "panel", "size": ["100%", "100%"], "controls": [{"chosen": chosen}, {"icon": icon}, {"text": text}]},
+           "mce_tab@genoa_common.button": {"size": [f"{100 // len(STORE_TABS)}%", "100%"], "$pressed_button_name": "button.tab_pressed", "$button_content": "genoa_store.mce_tab_content", "$background_style": "color",
+                                           "$background_color": [0.36, 0.43, 0.6], "$glow_enabled": False, "$shadow_enabled": False, "sound_name": "inmenu.general.button",
+                                           "bindings": [{"binding_type": "collection_details", **coll}]},
+           "mce_tab_bar": {"type": "stack_panel", "orientation": "horizontal", "size": ["100% - 24px", 48], "use_new_layout": True, "collection_name": "tab_collection",
+                           "controls": [{f"tab_{i}@genoa_store.mce_tab": {"collection_index": i, "$mce_tab_text": n, "$mce_tab_icon": "textures/ui/icons/pixel_icons/" + p}} for i, (n, p) in enumerate(STORE_TABS)]}}
+    t = t.replace(old, '"tabs@genoa_store.mce_tab_bar": {}').replace(mark, json.dumps(new, indent=2)[1:-1].strip() + ",\n\n  " + mark)
+    sunset = '"sunset_information_buttton@genoa_common.button": {'            # Mojang's goodbye button in the middle of the shop
+    if t.count(sunset) != 1:
+        sys.exit("store: the sunset button is not where it should be")
+    t = t.replace(sunset, sunset + ' "ignored": true,')
+    top = '"$jump_to_top_on_update": true'                                     # scroll back up when the tab changes, see native\\store_tabs.c
+    if t.count(top) != 1:
+        sys.exit("store: the scroll box is not where it should be")
+    t = t.replace(top, top + ', "$scroll_view_control_bindings": [{"binding_name": "#gesture_control_enabled"}, {"binding_name": "#tabs_visible", "binding_name_override": "#jump_to_top_requested", "binding_condition": "always"}]')
+    split = '"$currency_container_control": "genoa_store.split_currency_container"'      # one ruby total instead of paid + earned
+    if t.count(split) != 1:
+        sys.exit("store: the ruby box is not where it should be")
+    t = t.replace(split, split.replace("split_", "combined_"))
+    print("  store: fixed tab bar with", len(STORE_TABS), "tabs")
+    return t.encode("utf-8")
+
+
 def patch_lib(data, ip):
     for old, port, slash in TARGETS:
         new = f"http://{ip}:{port}{'/' if slash else ''}".encode()
@@ -407,7 +518,31 @@ def patch_lib(data, ip):
             sys.exit(f"expected exactly one {old.decode()} in {LIB}, found {data.count(needle)}")
         data = data.replace(needle, new + b"\x00" * (len(needle) - len(new)))
         print(f"  {old.decode()}  ->  {new.decode()}")
-    return apply_playfab_redirect(apply_code_patches(data), ip)
+    return apply_own_code(apply_store_redirect(apply_playfab_redirect(apply_code_patches(data), ip), ip))
+
+
+# --with-server: the whole server goes into the app and runs there (notes OWN_CODE_NOTES.txt section 10). Use it with the address 127.0.0.1 = "this phone".
+# Needs --own-code (native\\phone_server.c starts it) and phone\\runtime (python phone\\get_python.py, once).
+WITH_SERVER = "--with-server" in sys.argv
+ROOT = Path(__file__).resolve().parent.parent
+def server_files():
+    """-> (name in the apk, file, may be compressed)"""
+    rt = ROOT / "phone" / "runtime"
+    if not OWN_CODE: sys.exit("--with-server needs --own-code")
+    if not (rt / "libs" / "libearthpy.so").exists() or not (rt / "stdlib.zip").exists(): sys.exit("phone\\runtime is missing. Run once:  python phone\\get_python.py")
+    subprocess.run([sys.executable, str(ROOT / "phone" / "warm.py")], check=True)
+    for p in sorted((rt / "libs").glob("*.so")): yield "lib/arm64-v8a/" + p.name, p.read_bytes(), True
+    with zipfile.ZipFile(rt / "stdlib.zip") as z:
+        for n in z.namelist(): yield "assets/earth/py/" + n, z.read(n), False                        # Python reads these straight out of the apk, before it can unpack anything
+    yield "assets/earth/py/earth_boot.py", (ROOT / "phone" / "earth_boot.py").read_bytes(), False
+    skip = lambda rel: any(x in ("__pycache__", "static", "bak_catalog") for x in rel.parts) or ".bak" in rel.name or rel.name.endswith((".tmp", ".tgz", ".new"))
+    for top, where in ((ROOT / "server", "MinecraftEarth_local/server/"), (ROOT / "mods", "MinecraftEarth_local/mods/")):
+        for p in sorted(top.rglob("*")):
+            rel = p.relative_to(top)
+            if p.is_file() and not skip(rel) and (rel.parts[0] != "logs" or p.name == "rid_map.json"): yield "assets/earth/files/" + where + rel.as_posix(), p.read_bytes(), True
+    names = ROOT.parent / "Recompiled" / "data" / "packets.json"                                      # only nicer names in the log
+    if names.exists(): yield "assets/earth/files/Recompiled/data/packets.json", names.read_bytes(), True
+    for p in sorted((ROOT / "server" / "static" / "genoasvc").glob("genoa-*.mcpack")): yield "assets/earth/static/genoasvc/" + p.name, p, False
 
 
 def main():
@@ -433,8 +568,12 @@ def main():
                     data = patch_lib(data, ip)
                 elif name == UI_DEFS:
                     data = patch_ui_defs(data)
-                elif name == BASE_PACK + "contents.json" and ICONS:
+                elif name == BASE_PACK + "contents.json" and (ICONS or UI_ICONS):
                     data = patch_contents(data)
+                elif NO_TIMER and name in (BASE_PACK + "texts/en_US.lang", BASE_PACK + "texts/en_GB.lang"):
+                    data = patch_lang(data); print("  no-timer texts in", name.rsplit("/", 1)[1])
+                elif STORE and name == STORE_UI:
+                    data = patch_store_ui(data)
                 elif name == NSC:
                     data = patch_nsc(data)
                 elif name == MANIFEST and debug:
@@ -443,6 +582,24 @@ def main():
                 zi.compress_type = info.compress_type
                 zi.external_attr = info.external_attr
                 zout.writestr(zi, data)
+                if name == LIB and OWN_CODE:
+                    zo = zipfile.ZipInfo(LIB.rsplit("/", 1)[0] + "/libearth.so", info.date_time)
+                    zo.compress_type, zo.external_attr = info.compress_type, info.external_attr
+                    zout.writestr(zo, OWN_LIB.read_bytes())
+            if WITH_SERVER:
+                n = size = 0
+                for name, what, small in server_files():
+                    zi = zipfile.ZipInfo(name, (2020, 12, 18, 0, 55, 0)); zi.compress_type = zipfile.ZIP_DEFLATED if small else zipfile.ZIP_STORED; zi.external_attr = 0o644 << 16
+                    if isinstance(what, Path):
+                        zi.file_size = what.stat().st_size
+                        with zout.open(zi, "w") as to, open(what, "rb") as fr: shutil.copyfileobj(fr, to, 1 << 20)
+                        size += zi.file_size
+                    else: zout.writestr(zi, what); size += len(what)
+                    n += 1
+                print(f"  server: {n} files, {size / 1e6:.0f} MB, now part of the app")
+                if ip != "127.0.0.1": print("  !! the address is", ip, "- for the server inside the app it has to be 127.0.0.1")
+            for p in UI_ICONS:
+                zout.writestr(zipfile.ZipInfo(BASE_PACK + "textures/ui/" + p.name, (2020, 12, 18, 0, 55, 0)), p.read_bytes())
             for p in ICONS:
                 zout.writestr(zipfile.ZipInfo(BASE_PACK + "textures/ui/items/" + p.name, (2020, 12, 18, 0, 55, 0)), p.read_bytes())
             print(f"  icons: {len(ICONS)} missing slot icons added" if ICONS else "  icons: patch/icons is empty (python patch/make_icons.py draws the missing slot icons)")
@@ -451,7 +608,7 @@ def main():
         signed = sorted((tmp / "signed").glob("*.apk"))
         if not signed:
             sys.exit("signing failed: no signed APK was produced")
-        final = OUT / f"MinecraftEarth_{ip}.apk"
+        final = OUT / f"MinecraftEarth_{'phone' if WITH_SERVER else ip}{'_owncode' if OWN_CODE else ''}{'_store' if STORE else ''}{'_server' if WITH_SERVER else ''}.apk"
         shutil.copyfile(signed[-1], final)
     print("\nDone. Install this one:", final)
 

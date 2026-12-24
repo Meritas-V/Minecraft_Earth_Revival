@@ -2,8 +2,22 @@
  "result": {
   "potions": [],
   "miniFigs": [],
-  "miniFigRecords": [],
-  "activeEffects": []
+  "miniFigRecords": {},
+  "activeEffects": [],
+  "statusEffects": {
+   "tappableInteractionRadius": null,
+   "experiencePointRate": null,
+   "itemExperiencePointRates": null,
+   "attackDamageRate": null,
+   "playerDefenseRate": null,
+   "blockDamageRate": null,
+   "maximumPlayerHealth": 20,
+   "craftingSpeed": null,
+   "smeltingFuelIntensity": null,
+   "foodHealthRate": null
+  },
+  "scenarioBoosts": null,
+  "expiration": null
  },
  "expiration": null,
  "continuationToken": null,

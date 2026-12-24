@@ -18,3 +18,13 @@ server/active_plate.json
 server/player_state.json
 server/saves/
 patch/icons/
+server/adventure.json
+server/challenges.json
+server/stats_*.json
+server/store.json
+server/tappables.json
+server/mapdata/
+server/previews/
+patch/own/
+phone/runtime/
+phone/*.tar.gz

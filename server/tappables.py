@@ -1,0 +1,121 @@
+"""Tappables: the trees, mounds, animals and chests on the map that you tap for loot.
+Nothing is stored about where they are: every map tile (zoom 16) has a few places, and what stands on a place follows from tile + place + time slot. So the same spot shows the same thing after a restart, no internet needed.
+Only what you already collected is remembered (tappables.json, until its time slot is over).
+How the client reads it: notes MENUS_NOTES.txt section 11. Try it: python tappables.py [lat lon]"""
+import json, math, os, random, re, time, uuid
+HERE = os.path.dirname(os.path.abspath(__file__)); FILE = os.path.join(HERE, "tappables.json")
+NS = uuid.UUID("0c3f1d7e-52a8-4b0e-9d5b-6a1f7e2c8b44"); N = 1 << 16                 # tiles in one direction at zoom 16
+def num(name, default):
+    try: return int(os.environ.get(name, default))
+    except ValueError: return default
+PER_TILE = num("MCE_TAP_COUNT", 3)          # places in one tile (about 350 m wide in Denmark)
+NEAR = num("MCE_TAP_NEAR", 3)               # and extra places in every small tile (zoom 18, about 88 m) around you
+NEAR_AROUND = 2                             # 2 = 5x5 small tiles
+AROUND = num("MCE_TAP_TILES", 2)            # tiles in every direction: 2 = 5x5 tiles = the far ones
+RADIUS = num("MCE_TAP_RADIUS", 500)         # metres you can tap
+SLOT = num("MCE_TAP_MINUTES", 10) * 60      # how long one stands there
+SLOT_NEAR = num("MCE_TAP_NEAR_MINUTES", 4) * 60
+TAPS = {"Common": 3, "Rare": 5, "Epic": 7}  # the pack has pictures for 7 taps
+CHANCE = {"Common": 80, "Rare": 16, "Epic": 4}
+
+# kind: how often, models, always one or two of these, sometimes one of these (more often when rare), only from epic ones
+KINDS = {
+    "tree": (26, ["tree_oak_a", "tree_oak_b", "tree_oak_c"], [("log", 2, 6), ("planks", 4, 10), ("stick", 3, 8)], [("sapling", 1, 3), ("apple", 1, 3)], [("golden_apple", 1, 1)]),
+    "birch": (8, ["tree_birch_a"], [("log:2", 2, 6), ("planks:2", 4, 10)], [("sapling:2", 1, 3)], [("golden_apple", 1, 1)]),
+    "spruce": (8, ["tree_spruce_a"], [("log:1", 2, 6), ("planks:1", 4, 10)], [("sapling:1", 1, 3)], [("golden_apple", 1, 1)]),
+    "stone": (20, ["stone_mound_a", "stone_mound_b", "stone_mound_c"], [("cobblestone", 6, 16), ("stone:1", 3, 8), ("stone:3", 3, 8), ("stone:5", 3, 8), ("coal", 2, 6)], [("iron_ore", 1, 4), ("redstone", 2, 6), ("dye:4", 2, 5), ("gold_ore", 1, 2)], [("diamond", 1, 2), ("emerald", 1, 2)]),
+    "grass": (18, ["grass_mound_a", "grass_mound_b", "grass_mound_c"], [("dirt", 6, 16), ("wheat_seeds", 2, 6), ("gravel", 2, 6)], [("carrot", 1, 4), ("potato", 1, 4), ("red_flower", 1, 3), ("yellow_flower", 1, 3), ("flint", 1, 3)], [("golden_carrot", 1, 3)]),
+    "chicken": (6, ["chicken"], [("feather", 1, 4), ("chicken", 1, 2), ("egg", 1, 3)], ["chicken"], []),
+    "cow": (6, ["cow"], [("beef", 1, 3), ("leather", 1, 3)], ["cow"], []),
+    "pig": (6, ["pig"], [("porkchop", 1, 3)], ["pig"], []),
+    "sheep": (6, ["sheep"], [("wool", 1, 4), ("muttonraw", 1, 3)], ["sheep"], []),
+    "chest": (5, ["chest"], [("bread", 1, 3), ("torch", 4, 12), ("arrow", 4, 12), ("iron_ingot", 1, 4)], [("gold_ingot", 1, 3), ("redstone", 4, 10), ("bookshelf", 1, 2), ("ender_pearl", 1, 2)], [("diamond", 1, 3), ("adventure_crystal_common", 1, 1), ("golden_apple", 1, 1)]),
+}
+RUBY = {"Common": (.05, 1, 1), "Rare": (.35, 1, 3), "Epic": (1, 3, 8)}              # chance, least, most
+
+def tile_of(lat, lon):
+    lat = max(-85.0, min(85.0, lat)); return int((lon + 180) / 360 * N) % N, min(N - 1, max(0, int((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * N)))
+def place(x, y):
+    """tile numbers with a fraction -> latitude, longitude"""
+    return math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * y / N)))), x / N * 360 - 180
+def iso(t): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+def mob_item(kind, r):
+    import challenges, game_state
+    pool = [k for k in challenges.eggs(kind) if k in game_state.ITEM_ID]; plain = [k for k in pool if int(k.split(":")[1]) < 256]
+    if plain and r.random() < .6: pool = plain                 # the normal one more often than the coloured ones
+    return (r.choice(pool), 1, 1) if pool else None
+
+def one(x, y, k, now):
+    """what stands on place k of the tile now. k below 0 = the extra places of the small tiles, they come and go faster"""
+    SLOT = SLOT_NEAR if k < 0 else globals()["SLOT"]
+    phase = random.Random(f"{x}:{y}:{k}").randrange(SLOT); n = int(now + phase) // SLOT; start = n * SLOT - phase; r = random.Random(f"{x}:{y}:{k}:{n}")
+    fx, fy = r.uniform(.03, .97), r.uniform(.03, .97); kind = r.choices(list(KINDS), [v[0] for v in KINDS.values()])[0]; rarity = r.choices(list(CHANCE), list(CHANCE.values()))[0]
+    if k < 0: q = (-1 - k) // NEAR; fx, fy = (q % 4 + fx) / 4, (q // 4 + fy) / 4
+    lat, lon = place(x + fx, y + fy); model = r.choice(KINDS[kind][1])
+    return {"id": str(uuid.uuid5(NS, f"{x}:{y}:{k}:{n}")), "tile": f"{x}_{y}", "lat": lat, "lon": lon, "start": start, "end": start + SLOT, "kind": kind, "icon": f"genoa:{model}_tappable_map", "rarity": rarity, "seed": r.random()}
+def loot(t):
+    """-> [[item, amount]], rubies"""
+    import game_state
+    r = random.Random(t["seed"]); _, _, base, extra, best = KINDS[t["kind"]]; more = {"Common": 1, "Rare": 1.6, "Epic": 2.5}[t["rarity"]]
+    got = r.sample(base, min(len(base), 1 if t["rarity"] == "Common" and r.random() < .5 else 2))
+    if extra and r.random() < {"Common": .25, "Rare": .8, "Epic": 1}[t["rarity"]]: got.append(r.choice(extra))
+    if best and t["rarity"] == "Epic": got.append(r.choice(best))
+    out = {}
+    for g in got:
+        if isinstance(g, str): g = mob_item(g, r)
+        if g and g[0] in game_state.ITEM_ID: out[g[0]] = out.get(g[0], 0) + (r.randint(g[1], g[2]) if g[2] == 1 or g in best else max(1, round(r.randint(g[1], g[2]) * more)))
+    c, a, b = RUBY[t["rarity"]]; return [[k, v] for k, v in out.items()], r.randint(a, b) if r.random() < c else 0
+
+def taken():
+    try:
+        with open(FILE, encoding="utf-8") as fh: d = json.load(fh)
+    except (OSError, ValueError): return {}
+    return {k: v for k, v in d.items() if v > time.time()}
+def store(d):
+    with open(FILE + ".tmp", "w", encoding="utf-8") as fh: json.dump(d, fh)
+    os.replace(FILE + ".tmp", FILE)
+def near(lat, lon, now=None):
+    now = now or time.time(); cx, cy = tile_of(lat, lon); gone = taken(); out = []
+    for dy in range(-AROUND, AROUND + 1):
+        for dx in range(-AROUND, AROUND + 1):
+            y = cy + dy
+            if 0 <= y < N: out += [t for t in (one((cx + dx) % N, y, k, now) for k in range(PER_TILE)) if t["id"] not in gone]
+    px, py = (lon + 180) / 360 * N * 4, (1 - math.asinh(math.tan(math.radians(max(-85.0, min(85.0, lat))))) / math.pi) / 2 * N * 4
+    for sy in range(int(py) - NEAR_AROUND, int(py) + NEAR_AROUND + 1):
+        for sx in range(int(px) - NEAR_AROUND, int(px) + NEAR_AROUND + 1):
+            if 0 <= sy < N * 4: out += [t for t in (one(sx % (N * 4) // 4, sy // 4, -1 - (sy % 4 * 4 + sx % 4) * NEAR - i, now) for i in range(NEAR)) if t["id"] not in gone]
+    return out
+def view(t):
+    return {"id": t["id"], "tileId": t["tile"], "coordinate": {"latitude": t["lat"], "longitude": t["lon"]}, "spawnTime": iso(t["start"]), "expirationTime": iso(t["end"]), "type": "Tappable", "icon": t["icon"],
+            "metadata": {"rarity": t["rarity"], "rewardId": t["id"]}, "encounterMetadata": None, "tappableMetadata": {"rarity": t["rarity"]}}
+def settings():
+    """GET /settings. Names in small letters; without the three tap counts the client does not know how often to tap. Everything left out keeps the client's own value"""
+    return {"tappableinteractionradius": RADIUS, "tappablecullingradius": 900, "commontapcount": TAPS["Common"], "raretapcount": TAPS["Rare"], "epictapcount": TAPS["Epic"]}
+
+BASE = r"^/api/v1\.1"
+def handle(method, path, body_text):
+    import challenges, game_state, stats
+    if method == "GET" and path == "/api/v1.1/settings": return 200, challenges.env(settings())
+    m = re.match(BASE + r"/tappables/(\d+)_(\d+)$", path)
+    if not m or method != "POST": return None
+    try: tid = str(json.loads(body_text or "{}").get("id", "")).lower()
+    except (ValueError, AttributeError): tid = ""
+    x, y, now = int(m[1]), int(m[2]), time.time()
+    t = next((t for w in (now, now - 120) for t in (one(x, y, k, w) for k in range(-16 * NEAR, PER_TILE)) if t["id"] == tid), None)      # two minutes late is fine, the taps take a moment
+    with challenges._lock:
+        gone = taken()
+        if not t or tid in gone: print(f"           [tappable] {tid or 'no id'} in {m[1]}_{m[2]}: {'already collected' if t else 'not there (any more)'}", flush=True); return 404, challenges.env(None)
+        items, rubies = loot(t); sv = game_state.load(); o = game_state.owned(sv)
+        for n, k in items: o[n] = o.get(n, 0) + k
+        sv["owned"] = o; sv["rubies"] = sv.get("rubies", 0) + rubies; game_state.store(sv); gone[tid] = t["end"] + 300; store(gone)
+        stats.add("tap", t["kind"])
+        for n, k in items: stats.add("get", n, k)
+        d = challenges.refresh()
+    print(f"           [tappable] {t['rarity']} {t['kind']}: {', '.join(f'{k} {n}' for n, k in items)}{f', {rubies} rubies' if rubies else ''}", flush=True)
+    tok = {"lifetime": "Transient", "clientType": "redeemtappable", "clientProperties": {}, "validAtTime": None, "expirationTime": None, "rewards": challenges.reward_set({"items": items, "rubies": rubies}), "reason": None}
+    up = {"inventory": int(now), "challenges": d["v"]}; return 200, challenges.env({"token": tok, "updates": up}, **up)
+
+if __name__ == "__main__":
+    import sys, collections
+    a = [float(v) for v in sys.argv[1:3]] or [55.6761, 12.5683]; l = near(*a); print(len(l), "around", a, dict(collections.Counter(t["kind"] for t in l)), dict(collections.Counter(t["rarity"] for t in l)))
+    for t in l[:12]: print(f"  {t['rarity']:7}{t['kind']:8} {t['lat']:.5f} {t['lon']:.5f} until {time.strftime('%H:%M', time.localtime(t['end']))}  {loot(t)}")

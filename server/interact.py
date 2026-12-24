@@ -38,6 +38,7 @@ def place_meta(bid, aux, face, yaw, high, pitch=0.0):
     if bid == 251: return {0: 3, 1: 4, 2: 2, 3: 5}[h]
     if bid in (54, 146, 130, 61, 23, 125): return HEAD_FACE[(h + 2) & 3]        # chests, furnace, dispenser, dropper: front towards the player
     if bid in (86, 91): return (h + 2) & 3
+    if bid == 145: return (h + 1) & 3 | (aux & 12)                              # anvil: its long side across your view
     if bid in SLABS: return (aux & 7) | (8 if top else 0)
     return None
 STAIRS = {53, 67, 108, 109, 114, 128, 134, 135, 136, 156, 163, 164, 180, 203}

@@ -33,12 +33,27 @@ RESP = HERE / "responses"
 LOGDIR.mkdir(exist_ok=True)
 RESP.mkdir(exist_ok=True)
 LOGFILE = LOGDIR / "requests.jsonl"
+if __import__("os").environ.get("EARTH_PHONE") and LOGFILE.exists() and LOGFILE.stat().st_size > 4_000_000: LOGFILE.replace(LOGDIR / "requests_old.jsonl")      # room is short on the phone
 
 PORTS = {8081: "locator", 8082: "genoasvc", 8083: "staging", 8084: "playfab"}
 NICKNAME = "Meritas"   # the player name the fake PlayFab account reports
 lock = threading.Lock()
 BISECT_N = 0
 CAT_N = 0
+
+
+def static_file(path, in_app):
+    """-> (file, where it starts, how long). On the phone the big pack stays inside the app's own .apk (stored there without compression), no second copy"""
+    import os, struct, zipfile
+    if path.is_file(): return str(path), 0, path.stat().st_size
+    apk = os.environ.get("EARTH_PHONE") and os.environ.get("MCE_APK")
+    if not apk: return None
+    try:
+        with zipfile.ZipFile(apk) as z: i = z.getinfo(in_app)
+    except KeyError: return None
+    if i.compress_type != zipfile.ZIP_STORED: return None
+    with open(apk, "rb") as fh: fh.seek(i.header_offset); n, x = struct.unpack("<HH", fh.read(30)[26:30])
+    return apk, i.header_offset + 30 + n + x, i.file_size
 
 
 def safe(s):
@@ -117,6 +132,9 @@ def playfab_payload(path, body_txt):
     elif api.endswith("/GetPlayerCombinedInfo"):
         data = {"PlayFabId": pid, "InfoResultPayload": {"AccountInfo": {"PlayFabId": pid, "TitleInfo": {"DisplayName": NICKNAME}},
                                                        "PlayerProfile": {"PlayerId": pid, "DisplayName": NICKNAME}}}
+    elif "/Catalog/" in api:        # the store (APK switch --store). First round: valid but empty answers, the questions are in logs/requests.jsonl
+        print(f"           [store] {api}  {body_txt[:600]}", flush=True)
+        data = {"Count": 0, "Items": [], "Stores": []}
     elif api.endswith("/UpdateUserTitleDisplayName"):
         data = {"DisplayName": req.get("DisplayName") or NICKNAME}
     else:
@@ -193,6 +211,7 @@ def make_gradient(period=64, size=TILE_SIZE, vertical=False):
 
 def tile_png(x, y, z):
     """Pick the test tile. Mode comes from tiles_mode.txt:
+         map        the real ground from OpenStreetMap, made-up land without internet (realmap.py)
          mix        green/blue/sand/road by (x+y)%4  (shows whether colour changes the look, and tile edges)
          solid:<c>  every tile one colour, c = green|blue|sand|road|red|white|black|grey
          edge:<c>   same, but with a darker 1px border so you can see tile boundaries
@@ -205,6 +224,9 @@ def tile_png(x, y, z):
         mode = TILE_MODE_FILE.read_text().strip().lower() or "mix"
     except Exception:
         mode = "mix"
+    if mode == "map":
+        import realmap
+        return realmap.tile(x, y)
     if mode == "custom" and (TILE_CUSTOM / "custom.png").is_file():
         return (TILE_CUSTOM / "custom.png").read_bytes(), "custom.png"
     if mode.startswith("gradient"):          # gradient | gradient:<period px> | gradient:<period>:v (vertical ramp)
@@ -246,7 +268,7 @@ def load_save():
 
 
 def write_save(d):
-    SAVE_FILE.write_text(json.dumps(d, indent=1), encoding="utf-8")
+    import game_state; game_state.write_whole(SAVE_FILE, json.dumps(d, indent=1))
 
 
 def make_handler(label):
@@ -341,12 +363,23 @@ def make_handler(label):
                         pass
                     return
 
+            # MCE_STORE=1: the store button works (needs the APK built with --store)
+            if label == "genoasvc" and path_only.endswith("/api/v1.1/features") and __import__("os").environ.get("MCE_STORE") == "1":
+                f = json.loads((RESP / "genoasvc" / "GET_api_v1.1_features.json").read_text(encoding="utf-8")); f["result"]["commerce_enabled"] = True; f["result"]["enable_ruby_purchasing"] = False; payload = json.dumps(f).encode()
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload)
+                print("           -> features with the store switched on", flush=True); return
+
             # test map tiles: /tile/<z?>/<x>/<x>_<y>_<z>.png on the genoasvc host
             if label == "genoasvc" and self.command in ("GET", "HEAD"):
                 tm = TILE_RE.search(path_only)
                 if tm:
                     tx, ty, tz = int(tm.group(3)), int(tm.group(4)), int(tm.group(5))
-                    png, what = tile_png(tx, ty, tz)
+                    try:
+                        png, what = tile_png(tx, ty, tz)
+                    except Exception as e:                      # no answer yet: say so instead of a wrong picture, the phone would keep that one
+                        print(f"           !! tile x={tx} y={ty}: {type(e).__name__}: {e}", flush=True)
+                        self.send_response(503); self.send_header("Retry-After", "30"); self.send_header("Content-Length", "0"); self.end_headers()
+                        return
                     try:
                         self.send_response(200)
                         self.send_header("Content-Type", "image/png")
@@ -373,26 +406,28 @@ def make_handler(label):
                         (LOGDIR / "bisect_last.txt").write_text(pick.name)
                     nm = pick.name
                 sf = HERE / "static" / label / nm
-                if nm and sf.is_file():
-                    data = sf.read_bytes()
+                found = static_file(sf, f"assets/earth/static/{label}/{nm}") if nm else None
+                if found:
+                    size = found[2]
                     rng = self.headers.get("Range")
-                    code, start, end = 200, 0, len(data) - 1
+                    code, start, end = 200, 0, size - 1
                     if rng and rng.startswith("bytes="):
                         a, _, b = rng[6:].partition("-")
-                        start = int(a or 0); end = int(b) if b else len(data) - 1
+                        start = int(a or 0); end = min(int(b), size - 1) if b else size - 1
                         code = 206
-                    chunk = data[start:end + 1]
                     try:
                         self.send_response(code)
                         self.send_header("Content-Type", "application/octet-stream")
                         self.send_header("Accept-Ranges", "bytes")
                         if code == 206:
-                            self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
-                        self.send_header("Content-Length", str(len(chunk)))
+                            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                        self.send_header("Content-Length", str(end - start + 1))
                         self.end_headers()
                         if self.command != "HEAD":
-                            self.wfile.write(chunk)
-                        print(f"           -> served static {sf.name} ({len(chunk)}B, HTTP {code})", flush=True)
+                            with open(found[0], "rb") as fh:
+                                fh.seek(found[1] + start); left = end - start + 1
+                                while left > 0 and (part := fh.read(min(left, 1 << 18))): self.wfile.write(part); left -= len(part)
+                        print(f"           -> served static {sf.name} ({end - start + 1}B, HTTP {code})", flush=True)
                     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as e:
                         print(f"           !! client dropped during static transfer ({type(e).__name__})", flush=True)
                     return
@@ -406,7 +441,11 @@ def make_handler(label):
                     served = str(c.relative_to(HERE))
                     break
             else:
-                if label == "playfab":
+                if label == "playfab" and "/v2/" in self.path:      # the store, Xbox side
+                    try: import store; payload = json.dumps(store.catalog(self.command, self.path, body_txt, self.headers.get("Host") or "127.0.0.1:8084")).encode()
+                    except Exception as e: print(f"           !! store: {type(e).__name__}: {e}", flush=True); payload = b'{"count":0,"results":[]}'
+                    served = "store.py"
+                elif label == "playfab":
                     payload = playfab_payload(self.path, body_txt)
                     served = "built-in fake PlayFab"
             # {{HOST}} in a canned reply becomes the address the game used to reach us (10.0.2.2, your LAN IP, ...)
@@ -448,9 +487,19 @@ def lan_ip():
 
 
 if __name__ == "__main__":
+    import os
+    ready = dict(p.split(":") for p in os.environ.get("EARTH_FDS", "").split(",") if p)       # on the phone our C code opened the doors before Python was up, so the game never finds them closed
+    ThreadingHTTPServer.request_queue_size = 64; ThreadingHTTPServer.daemon_threads = True
     for port, label in PORTS.items():
-        srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(label))
+        if str(port) in ready:
+            srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(label), bind_and_activate=False); srv.socket.close(); srv.socket = socket.socket(fileno=int(ready[str(port)]))
+        else: srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(label))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
+    if os.environ.get("EARTH_PHONE"):                             # have the plate list ready before somebody opens it
+        def warm():
+            try: import buildplates; t = time.time(); buildplates.handle("GET", "/api/v1.1/buildplates"); print(f"plate list ready after {time.time() - t:.1f} s", flush=True)
+            except Exception as e: print("plate list:", repr(e), flush=True)
+        threading.Thread(target=warm, daemon=True).start()
     print(f"Mock backend up. This PC LAN IP is probably {lan_ip()}", flush=True)
     print(f"Listening on ports {', '.join(map(str, PORTS))}. Logging to {LOGFILE}")
     print("Ctrl+C to stop.")
