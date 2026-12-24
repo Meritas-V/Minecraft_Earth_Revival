@@ -229,9 +229,15 @@ HOUSE_PATCHES = [
 BRK_ADDRS = [int(a, 16) for arg in sys.argv if arg.startswith("--brk=") for a in arg[6:].split(",") if a]
 
 
+# With the server inside the app (--with-server) a plate has to open in airplane mode too. Before joining, 0x1dd3440 asks "is there a network?" (0x120f1b8 -> AppPlatform_android::isNetworkEnabled
+# @0x1104c94 -> Java) and shows "Couldn't connect to server, please try again later." without even trying. The answer is always yes now.
+OFFLINE_PATCHES = [
+    (0x1004c94, [0xD10143FF, 0xF90013F6], [0x52800020, 0xD65F03C0], "isNetworkEnabled @0x1104c94: always yes, our server is on the phone itself [--with-server]"),
+]
+
 def apply_code_patches(data):
     data = bytearray(data)
-    for off, old, new, note in CODE_PATCHES + (OPTIONAL_PATCHES if CLAMP_MODE else []) + (CRACK_PATCHES if CRACK_TICK else []) + (CRACK_VIS_PATCHES if CRACK_VIS else []) + (CRACK_EVT_PATCHES if CRACK_EVT else []) + (HAND_PATCHES if HAND_FORCE else []) + (AR_PATCHES if AR_KEEP else []) + (MAP_PATCHES if BACK_TO_MAP else []) + (BLOCK_PATCHES if ALL_BLOCKS else []) + (ARROW_PATCHES if ARROW_TRAIL else []) + (TAPPABLE_PATCHES if BIG_TAPPABLES else []) + (HOUSE_PATCHES if "--own-code" in sys.argv else []):
+    for off, old, new, note in CODE_PATCHES + (OPTIONAL_PATCHES if CLAMP_MODE else []) + (CRACK_PATCHES if CRACK_TICK else []) + (CRACK_VIS_PATCHES if CRACK_VIS else []) + (CRACK_EVT_PATCHES if CRACK_EVT else []) + (HAND_PATCHES if HAND_FORCE else []) + (AR_PATCHES if AR_KEEP else []) + (MAP_PATCHES if BACK_TO_MAP else []) + (BLOCK_PATCHES if ALL_BLOCKS else []) + (ARROW_PATCHES if ARROW_TRAIL else []) + (TAPPABLE_PATCHES if BIG_TAPPABLES else []) + (HOUSE_PATCHES if "--own-code" in sys.argv else []) + (OFFLINE_PATCHES if "--with-server" in sys.argv else []):
         cur = struct.unpack_from("<%dI" % len(old), data, off)
         if list(cur) != old:
             sys.exit(f"code patch at {off:#x} does not match the expected original bytes ({note})")
