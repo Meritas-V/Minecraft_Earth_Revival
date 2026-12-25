@@ -48,7 +48,7 @@ Requirements: Python 3.10+, Java (for APK signing), an arm64 Android phone on th
 1. Put your original APK next to this folder (`Minecraft+Earth_0.33.0_APKPure.apk`, see `patch/patch_apk.py`) and put
    [uber-apk-signer](https://github.com/patrickfav/uber-apk-signer) at `tools/uber-apk-signer-1.3.0.jar`.
    For `--own-code`: `pip install ziglang` (a C compiler as a Python package), then `python native/build.py`.
-2. Optional: `python patch/make_icons.py <your resource pack>` draws the slot icons the original pack does not have (anvil, shield, glass bottle...). Needs Pillow. The next step picks them up.
+2. Optional: `python patch/make_icons.py <your resource pack>` draws the slot icons the original pack does not have (anvil, shield, glass bottle...). Needs Pillow. The next step picks them up. `python patch/make_pack.py` (also Pillow) adds 41 vanilla mobs and three more trees for the map: it downloads the vanilla 1.14 resource pack and makes a new game pack with their models. `--back` undoes it.
 3. Build the patched APK with your PC's LAN IP: `build_apk.bat 192.168.x.x --clamp-mode --crack-tick --crack-visible --crack-events --hand-force --ar-keep --back-to-map --all-blocks --arrow-trail --big-tappables --no-timer --store --own-code`
    (every switch is explained in `patch/patch_apk.py`). This rewrites the three backend URLs in
    `libgenoa.so`, applies a few small binary fixes and re-signs the APK. The result lands in `out/`.

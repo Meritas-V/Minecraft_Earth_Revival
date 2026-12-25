@@ -1,6 +1,7 @@
 """Natural-looking terrain + editable world store for the Genoa/Bedrock replacement server.
 Legacy block ids (client reads 1 byte id + 4-bit data per block). Max height 96 (6 sub-chunks), see bedrock_server.py notes."""
 import json, math, struct
+import newblocks
 
 import os
 NEWGEN = os.environ.get("BEDROCK_GEN", "new") != "classic"      # 13 Dec: worldgen.py (biomes, caves, ores, trees); BEDROCK_GEN=classic = the old height-noise generator
@@ -54,6 +55,7 @@ class World:
         self.hm_full = hm_full                      # send heightmap 96 everywhere (the config that rendered bright)
         self.plate = plate                          # (minx, minz, size) -> everything outside this square is air (exposes the cross-section); None = infinite world
         self.chunks = {}                            # (cx,cz) -> (blocks, data)   index (x*16+z)*H + y
+        self.extra = {}                             # (x,y,z) -> (id, meta) of blocks above 255 (newblocks.py); the chunk only holds something that looks like them
         self.edits, self.save_file, self.dirty = {}, None, False      # player changes: (x,y,z) -> (id, meta), see load_edits()
 
     def load_edits(self, path):
@@ -61,6 +63,7 @@ class World:
         try:
             for k, v in json.load(open(path, encoding="utf-8")).items(): self.edits[tuple(int(n) for n in k.split(","))] = (v[0], v[1])
         except FileNotFoundError: pass
+        self.extra = {p: v for p, v in self.edits.items() if v[0] > 255}
         self.chunks.clear()
 
     def flush_edits(self):
@@ -172,20 +175,29 @@ class World:
             for (x, y, z), (bid, meta) in list(self.edits.items()):
                 if (x >> 4, z >> 4) == (cx, cz):
                     i = ((x & 15) * 16 + (z & 15)) * H + y
+                    if bid > 255: bid, meta = newblocks.looks(bid, meta)
                     c[0][i] = bid; c[1][i] = meta
         return c
 
     def get_block(self, x, y, z):
         if not 0 <= y < H: return AIR
+        if self.extra and (x, y, z) in self.extra: return self.extra[x, y, z][0]
         b, _ = self.chunk(x >> 4, z >> 4)
         return b[((x & 15) * 16 + (z & 15)) * H + y]
+
+    def get_meta(self, x, y, z):
+        if not 0 <= y < H: return 0
+        if self.extra and (x, y, z) in self.extra: return self.extra[x, y, z][1]
+        _, d = self.chunk(x >> 4, z >> 4); return d[((x & 15) * 16 + (z & 15)) * H + y]
 
     def set_block(self, x, y, z, bid, meta=0):
         if not 0 <= y < H: return False
         b, d = self.chunk(x >> 4, z >> 4)
         i = ((x & 15) * 16 + (z & 15)) * H + y
-        b[i] = bid; d[i] = meta & 15
         self.edits[(x, y, z)] = (bid, meta & 15); self.dirty = True
+        if bid > 255: self.extra[(x, y, z)] = (bid, meta & 15); bid, meta = newblocks.looks(bid, meta)
+        elif self.extra: self.extra.pop((x, y, z), None)
+        b[i] = bid; d[i] = meta & 15
         return True
 
     def payload(self, cx, cz):

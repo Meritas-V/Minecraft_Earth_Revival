@@ -9,6 +9,11 @@ KEEP = 120                                                                 # lin
 
 # ---------------------------------------------------------------- the pages, in the order they stand in the book. A page sits in the tab of its items, so never mix item categories in one page
 MOBS = ["Chicken", "Cow", "Pig", "Sheep", "Rabbit", "Llama", "Parrot", "Ocelot", "Polar Bear", "Wolf", "Squid", "Fish", "Golem", "Slime", "Zombie", "Skeleton", "Spider", "Creeper", "Witch"]
+# 25 Dec: the vanilla mobs; the game has a page for each of them already
+_van = {"horse": "Horse", "zombie_horse": "Horse", "skeleton_horse": "Horse", "donkey": "Donkey", "mule": "Mule", "bat": "Bat", "cat": "Cat", "panda": "Panda", "dolphin": "Dolphin", "turtle": "Turtle", "villager_v2": "Villager", "mooshroom": "Cow", "wolf": "Wolf",
+        "iron_golem": "Golem", "snow_golem": "Golem", "llama": "Llama", "pufferfish": "Fish", "cod": "Fish", "zombie_pigman": "Zombie", "cave_spider": "Spider", "evocation_illager": "Evoker"}
+_van.update({n: n.replace("_", " ").title() for n in "enderman silverfish ghast magma_cube blaze zombie_villager stray husk wither_skeleton guardian elder_guardian wither shulker endermite vindicator phantom ravager vex drowned pillager".split()})
+MOBS += [t for t in dict.fromkeys(_van.values()) if t not in MOBS]
 BLOCKS = ["Natural Blocks", "Plants", "Stone Blocks", "Stone Stairs", "Stone Slabs", "Stone Walls", "Manufactured Blocks", "Mechanisms", "Concrete", "Crafted Glass", "Wool", "Carpets"]
 ITEMS = ["Food", "Natural Items", "Mob Drops", "Coal", "Dyes", "Beds", "Manufactured Items", "Wooden Tools", "Stone Tools", "Iron Tools", "Golden Tools", "Diamond Tools", "Equipment"]
 SMELTED = ["Cooked Food", "Smelted Materials"]
@@ -18,7 +23,7 @@ _body = {"chicken": "Chicken", "cow": "Cow", "pig": "Pig", "sheep": "Sheep", "ra
 _home = {"Llama": "Savanna", "Parrot": "Jungle", "Ocelot": "Jungle", "Polar Bear": "IcePlains", "Squid": "Ocean", "Fish": "Ocean", "Wolf": "Taiga", "Witch": "Swampland", "Slime": "Swampland"}
 _drops = set("string feather gunpowder bone leather slime_ball blaze_rod ghast_tear ender_pearl rabbit_foot rabbit_hide phantom_membrane nautilus_shell magma_cream dragon_breath netherStar prismarine_shard".split())
 _natural = set("diamond emerald redstone glowstone_dust quartz flint clay_ball snowball reeds buttercup prismarine_crystals heart_of_the_sea gold_nugget iron_nugget".split())
-_plants = set("sapling yellow_flower red_flower brown_mushroom red_mushroom cactus waterlily leaves leaves2 pumpkin melon_block wheat_seeds pumpkin_seeds melon_seeds beetroot_seeds nether_wart wheat kelp bamboo hay_block".split())
+_plants = set("sapling yellow_flower red_flower brown_mushroom red_mushroom cactus waterlily leaves leaves2 pumpkin melon_block wheat_seeds pumpkin_seeds melon_seeds beetroot_seeds nether_wart wheat kelp bamboo hay_block flower_pink_daisy coral coral_fan sea_pickle carved_pumpkin".split())
 _cooked = set("cooked_porkchop cooked_beef cooked_chicken muttoncooked cooked_rabbit cooked_fish cooked_salmon baked_potato dried_kelp chorus_fruit_popped".split())
 _stone = set("stone cobblestone mossy_cobblestone sandstone red_sandstone stonebrick obsidian netherrack soul_sand end_stone magma bone_block prismarine glowstone".split())
 _gadget = set("dispenser dropper noteblock golden_rail detector_rail activator_rail rail sticky_piston piston tnt lever redstone_torch redstone_lamp redstone_block tripwire_hook daylight_detector observer trapped_chest".split())
@@ -27,7 +32,7 @@ def page(key):
     """item -> title of its page"""
     n, aux = itemdefs.split(key); cat = itemdefs.ITEMS[key]["cat"]
     if cat == "Mobs":
-        import mobs; return _body[mobs.D[aux][1]]
+        import mobs; return _van[mobs.VANILLA[aux][0]] if aux in mobs.VANILLA else _body[mobs.D[aux][1]]
     if cat == "Equipment":
         m = re.match(r"(wooden|stone|iron|golden|diamond)_(sword|shovel|pickaxe|axe|hoe)$", n); return f"{m[1].capitalize()} Tools" if m else "Equipment"
     if cat == "Nature":
@@ -37,11 +42,12 @@ def page(key):
     if cat == "Construction":
         if n in ("concrete", "concrete_powder"): return "Concrete"
         if n in ("glass", "glass_pane", "stained_glass", "stained_glass_pane"): return "Crafted Glass"
+        if n in ("rainbow_wool", "rainbow_carpet"): return {"rainbow_wool": "Wool", "rainbow_carpet": "Carpets"}[n]
         if n in ("wool", "carpet"): return {"wool": "Wool", "carpet": "Carpets"}[n]
         if n == "cobblestone_wall": return "Stone Walls"
         if n.startswith("stone_slab"): return "Stone Slabs"
         if n.endswith("_stairs") and not n.startswith(_wood): return "Stone Stairs"
-        if n in _gadget or n.endswith(("_button", "_pressure_plate")): return "Mechanisms"
+        if n in _gadget or n.endswith(("_button", "_pressure_plate", "_trapdoor")) and not n == "iron_trapdoor": return "Mechanisms"
         return "Stone Blocks" if n in _stone or n.endswith("_ore") else "Manufactured Blocks"
     if n == "coal": return "Coal"
     if n == "dye": return "Dyes"

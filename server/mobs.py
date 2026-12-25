@@ -34,6 +34,26 @@ D[5055] = ("genoa:fancy_chicken", "chicken", "passive", 4, 0, "walk"); D[5034] =
 D[5027] = ("genoa:rainbow_sheep", "sheep", "passive", 8, 0, "walk")
 for _a, _n in zip(range(5040, 5046), ("rocky", "flecked", "inky", "patched", "fuzzy", "long_nosed")): D[_a] = (f"genoa:{_n}_sheep", "sheep", "passive", 8, 0, "walk")
 for _a, _n in ((5046, "freckled"), (5047, "muddy_foot"), (5049, "vested"), (5050, "harelequin"), (5051, "bold_striped")): D[_a] = (f"genoa:{_n}_rabbit", "rabbit", "passive", 3, 0, "walk")
+# 25 Dec: the vanilla mobs. The game's code still has all of them; their looks come from Mojang's 1.14 pack (patch\\make_pack.py). aux = their number in the game's own table (0649b480).
+# style fly = moves through the air, float = like fly but shoots from there. Left out: the ender dragon (its body is many parts the server would have to steer).
+VANILLA = {
+ 14: ("wolf", "wolf", "neutral", 8, 4, "walk"), 16: ("mooshroom", "cow", "passive", 10, 0, "walk"), 19: ("bat", "bat", "passive", 6, 0, "fly"), 20: ("iron_golem", "golem", "golem", 100, 10, "walk"),
+ 21: ("snow_golem", "snowman", "golem", 4, 1, "shoot"), 23: ("horse", "horse", "passive", 20, 0, "walk"), 24: ("donkey", "horse", "passive", 20, 0, "walk"), 25: ("mule", "horse", "passive", 20, 0, "walk"),
+ 26: ("skeleton_horse", "bonehorse", "passive", 15, 0, "walk"), 27: ("zombie_horse", "deadhorse", "passive", 15, 0, "walk"), 29: ("llama", "llama", "neutral", 20, 1, "shoot"),
+ 31: ("dolphin", "dolphin", "passive", 10, 0, "swim"), 74: ("turtle", "turtle", "passive", 30, 0, "walk"), 75: ("cat", "cat", "passive", 10, 0, "walk"), 108: ("pufferfish", "fish", "passive", 3, 0, "swim"),
+ 112: ("cod", "fish", "passive", 3, 0, "swim"), 113: ("panda", "panda", "neutral", 20, 6, "walk"), 115: ("villager_v2", "villager", "passive", 20, 0, "walk"),
+ 36: ("zombie_pigman", "pigman", "neutral", 20, 5, "walk"), 38: ("enderman", "enderman", "neutral", 40, 7, "walk"), 39: ("silverfish", "bug", "hostile", 8, 1, "walk"), 40: ("cave_spider", "cavespider", "hostile", 12, 2, "walk"),
+ 41: ("ghast", "ghast", "hostile", 10, 6, "float"), 42: ("magma_cube", "magma", "hostile", 16, 4, "hop"), 43: ("blaze", "blaze", "hostile", 20, 5, "float"), 44: ("zombie_villager", "zombie", "hostile", 20, 3, "walk"),
+ 46: ("stray", "skeleton", "hostile", 20, 2, "shoot"), 47: ("husk", "zombie", "hostile", 20, 3, "walk"), 48: ("wither_skeleton", "witherskeleton", "hostile", 20, 6, "walk"),
+ 49: ("guardian", "guardian", "passive", 30, 0, "swim"), 50: ("elder_guardian", "elder", "passive", 80, 0, "swim"), 52: ("wither", "wither", "hostile", 150, 8, "float"), 54: ("shulker", "shulker", "hostile", 30, 4, "still"),
+ 55: ("endermite", "bug", "hostile", 8, 2, "walk"), 57: ("vindicator", "vindicator", "hostile", 24, 9, "walk"), 58: ("phantom", "phantom", "hostile", 20, 4, "fly"), 59: ("ravager", "ravager", "hostile", 100, 12, "walk"),
+ 104: ("evocation_illager", "evoker", "hostile", 24, 4, "walk"), 105: ("vex", "vex", "hostile", 14, 5, "fly"), 110: ("drowned", "zombie", "hostile", 20, 3, "walk"), 114: ("pillager", "pillager", "hostile", 24, 3, "shoot")}
+def _pack():
+    """without the bigger pack these mobs have no looks and could take the game down with them"""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "responses", "genoasvc", "GET_api_v1.1_resourcepacks_2020.1217.02_default.json"), encoding="utf-8") as fh: return json.load(fh)["result"][0]["resourcePackVersion"] != "2020.1214.4"
+    except (OSError, ValueError, KeyError, IndexError): return False
+if os.environ.get("MCE_VANILLA_MOBS", "1") != "0" and _pack(): D.update({a: ("minecraft:" + v[0], *v[1:]) for a, v in VANILLA.items()})
 BY_ID = {v[0]: a for a, v in D.items()}
 def item_key(aux): return f"spawn_egg:{aux}"
 
@@ -47,14 +67,26 @@ BODY = {
  "witch": (0.6, 1.9, [("redstone", 0, 2), ("sugar", 0, 2), ("stick", 0, 2)]), "wolf": (0.6, 0.8, [("bone", 0, 2)]),
  "golem": (1.4, 2.9, [("iron_ingot", 3, 5)]), "snowman": (0.4, 1.8, [("snowball", 0, 8), ("melon", 0, 2)]),
  "slime": (2.0, 2.0, []), "slime_m": (1.0, 1.0, []), "slime_s": (0.5, 0.5, [("slime_ball", 0, 2)]),
+ "bat": (0.5, 0.9, []), "horse": (1.4, 1.6, [("leather", 0, 2)]), "bonehorse": (1.4, 1.6, [("bone", 0, 2)]), "deadhorse": (1.4, 1.6, [("rotten_flesh", 0, 2)]), "dolphin": (0.9, 0.6, [("fish", 0, 1)]),
+ "turtle": (1.2, 0.4, []), "panda": (1.7, 1.5, [("bamboo", 1, 1)]), "villager": (0.6, 1.9, []), "pigman": (0.6, 1.9, [("rotten_flesh", 0, 1), ("gold_nugget", 0, 1)]), "enderman": (0.6, 2.9, [("ender_pearl", 0, 1)]),
+ "bug": (0.4, 0.3, []), "cavespider": (0.7, 0.5, [("string", 0, 2), ("spider_eye", 0, 1)]), "ghast": (4.0, 4.0, [("ghast_tear", 0, 1), ("gunpowder", 0, 2)]), "magma": (1.0, 1.0, [("magma_cream", 0, 1)]),
+ "blaze": (0.5, 1.8, [("blaze_rod", 0, 1)]), "witherskeleton": (0.72, 2.0, [("coal", 0, 1), ("bone", 0, 2)]), "guardian": (0.85, 0.85, [("prismarine_shard", 0, 2), ("fish", 0, 1)]),
+ "elder": (1.99, 1.99, [("prismarine_shard", 0, 2), ("sponge:1", 1, 1)]), "wither": (1.0, 3.0, [("netherStar", 1, 1)]), "shulker": (1.0, 1.0, []), "vindicator": (0.6, 1.9, [("emerald", 0, 1)]),
+ "phantom": (0.9, 0.5, [("phantom_membrane", 0, 1)]), "ravager": (1.9, 1.2, [("saddle", 1, 1)]), "evoker": (0.6, 1.9, [("emerald", 1, 2)]), "vex": (0.4, 0.8, []), "pillager": (0.6, 1.9, [("arrow", 0, 2)]),
 }
 SPLIT = {5065: 5064, 5064: 5063}                 # a big slime splits into two smaller ones
 SHOTS = {5006: "genoa:bone_shard", 5012: "genoa:melon_seed_projectile", 5058: "genoa:rotten_flesh_projectile", 34: "minecraft:arrow",
-         45: "minecraft:splash_potion", 5057: "minecraft:splash_potion"}
+         45: "minecraft:splash_potion", 5057: "minecraft:splash_potion", 21: "minecraft:snowball", 29: "minecraft:llama_spit", 41: "minecraft:fireball", 43: "minecraft:small_fireball",
+         46: "minecraft:arrow", 52: "minecraft:wither_skull", 54: "minecraft:shulker_bullet", 114: "minecraft:arrow"}
 # full type numbers the game uses for the vanilla ones (sent in the player-hurt packet)
-FULL_TYPE = {32: 199456, 33: 2849, 34: 1116962, 35: 264995, 45: 2861, 28: 4892}
+FULL_TYPE = {32: 199456, 33: 2849, 34: 1116962, 35: 264995, 45: 2861, 28: 4892,
+             14: 0x530e, 20: 0x314, 21: 0x315, 29: 0x131d, 36: 0x10b24, 38: 0xb26, 39: 0x40b27, 40: 0x40b28, 41: 0xb29, 42: 0xb2a, 43: 0xb2b, 44: 0x30b2c, 46: 0x110b2e, 47: 0x30b2f, 48: 0x110b30, 52: 0x10b34,
+             54: 0xb36, 55: 0x40b37, 57: 0xb39, 58: 0x10b3a, 59: 0xb3b, 104: 0xb68, 105: 0xb69, 110: 0x30b6e, 113: 0x1371, 114: 0xb72}
 
+# 25 Dec: what only these drop, on top of what their kind drops
+ALSO = {5000: [("mud", 1, 3)], 5027: [("rainbow_wool", 1, 2)], 5010: [("flower_pink_daisy", 0, 2)], 5008: [("sea_pickle", 0, 1)], 74: [("turtle_egg", 0, 1)], 108: [("coral:4", 0, 1)], 31: [("coral", 0, 1)], 112: [("coral:2", 0, 1)], 49: [("coral_block:1", 0, 2)], 50: [("coral_block:3", 1, 3)]}
 COMMON = [10, 11, 12, 13, 18] * 3 + list(range(5014, 5035)) + [5040, 5041, 5042, 5043, 5044, 5045, 5046, 5047, 5049, 5050, 5051, 5055]
+HOMES = {"snowy": [21], "taiga": [14, 14], "jungle": [113, 30], "swamp": [], "desert": [29], "mesa": [24], "savanna": [23, 24, 29], "mushroom": [16, 16], "flowers": [23], "island": [31, 74, 112], "mountains": [29, 25], "caverns": [19, 19, 19]}
 RARE = [5000, 5001, 5002, 5003, 5004, 5005, 5007, 5010, 30, 22]
 # which animals belong where (plate style of worldgen2.py -> mob numbers); every third one still comes from the general list
 AT_HOME = {"snowy": [28, 5005, 5047, 18, 5042], "taiga": [18, 5051, 5004, 5005], "jungle": [30, 30, 22, 5026, 10], "swamp": [5000, 5013, 5013, 5034], "desert": [18, 5046, 5003, 5007],
@@ -63,7 +95,13 @@ AT_HOME = {"snowy": [28, 5005, 5047, 18, 5042], "taiga": [18, 5051, 5004, 5005],
 HOSTILE_AT = {"swamp": [5065, 45, 5057, 32], "caverns": [35, 5006, 5059, 33, 34], "darkforest": [5009, 35, 32, 34], "snowy": [34, 34, 5009], "mushroom": []}
 HOSTILE = {"overworld": [32, 32, 32, 34, 34, 35, 35, 33, 5058, 5059, 5006, 5009, 5065], "nether": [34, 5006, 5009, 5058, 5065], "end": [5006, 5009]}
 
+if 14 in D:
+    for _s, _l in HOMES.items(): AT_HOME.setdefault(_s, []).extend(_l)
+    RARE += [23, 24, 75, 14, 115, 20]
+    for _s, _l in {"swamp": [110], "caverns": [40, 39, 19], "darkforest": [57, 114, 58], "snowy": [46, 46], "desert": [47, 47, 32, 34], "mesa": [47, 35, 34]}.items(): HOSTILE_AT.setdefault(_s, []).extend(_l)
+    HOSTILE["overworld"] += [44, 38, 114, 58]; HOSTILE["nether"] += [43, 43, 42, 42, 36, 36, 48, 48, 41]; HOSTILE["end"] += [38, 38, 38, 38, 55, 54]
 SOFT = {0, 6, 27, 28, 31, 32, 37, 38, 39, 40, 50, 55, 59, 66, 69, 75, 76, 77, 78, 83, 106, 143, 171, 175}   # a mob can stand inside these
+import newblocks; SOFT |= newblocks.PLANTS | newblocks.PLATES | newblocks.BUTTONS | {newblocks.IDS.get("rainbow_carpet", 171)}
 WATER = {8, 9}
 BAD = {8, 9, 10, 11, 17, 18, 51, 81, 161, 162}   # never step onto these
 DAMAGE = {}                                      # Bedrock attack damage by legacy item id (wood, stone, iron, gold, diamond); anything else = 1
@@ -89,7 +127,13 @@ SHOT = {"minecraft:arrow":               dict(power=1.6,  grav=0.05, keep=0.99, 
         "minecraft:splash_potion":       dict(power=0.75, grav=0.05, keep=0.99, spread=4, every=(3.0, 4.0)),
         "genoa:bone_shard":              dict(power=1.3,  grav=0.05, keep=0.99, spread=4, every=(3.0, 4.5)),
         "genoa:melon_seed_projectile":   dict(power=1.3,  grav=0.05, keep=0.99, spread=4, every=(1.5, 2.5)),
-        "genoa:rotten_flesh_projectile": dict(power=0.8,  grav=0.05, keep=0.99, spread=4, every=(3.0, 4.0))}
+        "genoa:rotten_flesh_projectile": dict(power=0.8,  grav=0.05, keep=0.99, spread=4, every=(3.0, 4.0)),
+        "minecraft:snowball":            dict(power=1.5,  grav=0.03, keep=0.99, spread=6, every=(1.0, 1.5)),
+        "minecraft:llama_spit":          dict(power=1.5,  grav=0.06, keep=0.99, spread=6, every=(2.0, 3.0)),
+        "minecraft:small_fireball":      dict(power=0.9,  grav=0.0,  keep=1.0,  spread=5, every=(1.5, 4.0)),        # these four fly straight
+        "minecraft:fireball":            dict(power=0.7,  grav=0.0,  keep=1.0,  spread=3, every=(3.0, 5.0)),
+        "minecraft:wither_skull":        dict(power=0.9,  grav=0.0,  keep=1.0,  spread=3, every=(2.0, 3.0)),
+        "minecraft:shulker_bullet":      dict(power=0.4,  grav=0.0,  keep=1.0,  spread=1, every=(3.0, 5.0))}
 WIND = {5006: 1.17, 5058: 0.42, 5057: 1.15}
 TICK, AHEAD = 0.05, 3                            # the client spreads every position packet over 3 ticks (033a1128 -> steps = 3, 037b6f20 moves 1/3, 1/2, 1/1 of the rest)
 ARROW_STAYS = 8.0                                # seconds an arrow sticks in a block
@@ -122,7 +166,7 @@ def lob(dist, dy, sh):
         if a is not None: return a, sh
         if sh["power"] >= 1.6: return max(math.pi / 4, math.atan2(dy, max(dist, 0.01))), sh
         sh = dict(sh, power=round(sh["power"] + 0.1, 2))
-HELD = {34: 261} if os.environ.get("BEDROCK_MOB_HELD", "1") != "0" else {}      # mob number -> item in its hand (skeleton: bow)
+HELD = {34: 261, 46: 261, 48: 272, 36: 283, 57: 258} if os.environ.get("BEDROCK_MOB_HELD", "1") != "0" else {}      # mob number -> item in its hand (skeleton: bow)
 
 def uv(v):
     out = bytearray()
@@ -298,12 +342,15 @@ class Mobs:
                 if m["dead"]: continue
             style = D[m["aux"]][5]
             if style == "swim": self.swim(eid, m, now, dt, out); continue
+            if style in ("fly", "float"): self.air(eid, m, now, dt, out); continue
             if self.fall(eid, m, dt, out): continue
             tgt = self.target(eid, m, now); after = 0 if not tgt else (1 if tgt[0] == "player" else tgt[0])
             if after != m.get("after", 0): m["after"] = after; out.append(pk_target(eid, after))
             if not tgt and m.get("wind"): m["wind"] = None; out.append(pk_molang(eid, shots_preparing=0.0, start_shooting_animation=0.0, cast_preparing=0.0))
             if tgt: self.fight(eid, m, tgt, now, dt, out)
-            else: m["fuse"] = None; self.wander(eid, m, now, dt, out)
+            else:
+                m["fuse"] = None
+                if style != "still": self.wander(eid, m, now, dt, out)
         if out: self.send(*out)
 
     def fall(self, eid, m, dt, out):
@@ -341,6 +388,27 @@ class Mobs:
         if not self.inside(nx, nz) or self.block(nx, ny, nz) not in WATER: m["goal"] = None; return
         m["x"], m["y"], m["z"], m["yaw"] = nx, ny, nz, yaw_to(gx, gz); out.append(pk_move(eid, nx, ny, nz, m["yaw"]))
 
+    def air(self, eid, m, now, dt, out):
+        """flying mobs: drift around a few blocks above the ground; the ones that hit come down to you, the ones that shoot stay up"""
+        aux = m["aux"]; _, body, _, _, dmg, style = D[aux]; w, h, _ = BODY[body]; tgt = self.target(eid, m, now); after = 0 if not tgt else (1 if tgt[0] == "player" else tgt[0])
+        if after != m.get("after", 0): m["after"] = after; out.append(pk_target(eid, after))
+        mid = (m["x"], m["y"] + h * 0.6, m["z"]); speed = 1.6
+        if tgt and style == "float":
+            if now >= m["atk"]:
+                m["atk"] = now + (random.uniform(*SHOT[SHOTS[aux]]["every"]) if self.sees(mid, tgt[1]) else 0.5)
+                if self.sees(mid, tgt[1]): self.log(f"   MOB {eid} {D[aux][0]} shoots"); self.shoot(now, eid, aux, dmg, tgt[0], mid, (tgt[1][0], tgt[1][1] - (0.35 if tgt[0] == "player" else 0), tgt[1][2]), out)
+        elif tgt:
+            d = math.dist(tgt[1], mid); speed = 3.5
+            if d <= min(REACH, 2.5) and now >= m["atk"] and self.sees(mid, tgt[1]): m["atk"], m["goal"] = now + 2.0, None; out.append(self.event(eid, 4)); self.strike(tgt[0], aux, dmg, (m["x"], m["y"], m["z"]), 2)
+            elif now >= m["atk"] - 0.8: m["goal"] = (tgt[1][0], tgt[1][1] - h * 0.6, tgt[1][2], now + 0.5)
+        if m["goal"] is None or now > m["goal"][3] or math.dist(m["goal"][:3], (m["x"], m["y"], m["z"])) < 0.3:
+            wd = self.world(); px, pz, size = wd.plate; r = min(1.0 + w / 2, size / 2); gx, gz = px + random.uniform(r, size - r), pz + random.uniform(r, size - r)
+            top = next((y + 1 for y in range(self.H - 1, wd.y0 - 1, -1) if self.block(gx, y, gz) not in SOFT), wd.y0 + 1); m["goal"] = (gx, min(self.H - h - 1, top + random.uniform(1.5, 5)), gz, now + random.uniform(3, 7))
+        d = [m["goal"][k] - m[c] for k, c in enumerate("xyz")]; n = max(math.hypot(*d), 0.01); step = min(speed * dt, n); q = [m[c] + d[k] / n * step for k, c in enumerate("xyz")]
+        if not all(self.clear(q[0], q[1] + k, q[2]) for k in (0.1, h * 0.9)): m["goal"] = None; q = [m["x"], m["y"] + (0.6 * dt if self.clear(m["x"], m["y"] + h + 0.3, m["z"]) else 0), m["z"]]
+        yaw = yaw_to(tgt[1][0] - m["x"], tgt[1][2] - m["z"]) if tgt else yaw_to(d[0], d[2]) if math.hypot(d[0], d[2]) > 0.2 else m["yaw"]
+        m["x"], m["y"], m["z"] = q; m["yaw"] = yaw; out.append(pk_move(eid, *q, yaw))
+
     # ---- fighting ----
     def target(self, eid, m, now):
         """who this mob is after: ("player", position) | (mob id, position) | None"""
@@ -356,7 +424,7 @@ class Mobs:
         px, pz, size = self.world().plate
         return px - LEASH <= p[0] <= px + size + LEASH and pz - LEASH <= p[2] <= pz + size + LEASH
     def meta(self, x, y, z):
-        _, d = self.world().chunk(x >> 4, z >> 4); return d[((x & 15) * 16 + (z & 15)) * self.H + y]
+        return self.world().get_meta(x, y, z)
     def clear(self, x, y, z):
         """can a look, a hit or an arrow pass this point"""
         b = self.block(x, y, z)
@@ -377,9 +445,9 @@ class Mobs:
         h = BODY[D[m["aux"]][1]][1]; return any(self.sees((m["x"], m["y"] + h * k, m["z"]), t) for k in (0.85, 0.5))
     def fight(self, eid, m, tgt, now, dt, out):
         who, (tx, ty, tz) = tgt; aux = m["aux"]; ident, body, _, _, dmg, style = D[aux]
-        head = m["y"] + BODY[body][1] * 0.85; dist = math.dist((tx, ty, tz), (m["x"], head, m["z"])); flat = math.hypot(tx - m["x"], tz - m["z"])
+        head = m["y"] + BODY[body][1] * 0.85; still = style == "still"; style = "shoot" if still else style; dist = math.dist((tx, ty, tz), (m["x"], head, m["z"])); flat = math.hypot(tx - m["x"], tz - m["z"])
         near = 10.0 if style == "shoot" and self.sees((m["x"], head, m["z"]), (tx, ty, tz)) else 1.0      # no clear shot: walk closer
-        moving = not m.get("wind") and flat > near and self.walk(eid, m, tx, tz, CHASE, dt, out)
+        moving = not still and not m.get("wind") and flat > near and self.walk(eid, m, tx, tz, CHASE, dt, out)
         if not moving:                                          # stand and look at the target
             yaw = yaw_to(tx - m["x"], tz - m["z"])
             if abs((yaw - m["yaw"] + 180) % 360 - 180) > 4: m["yaw"] = yaw; out.append(pk_move(eid, m["x"], m["y"], m["z"], yaw))
@@ -494,7 +562,7 @@ class Mobs:
                 if mood == "hostile": stats.add("kill", "hostile", 1, adv)
             if m["aux"] in SPLIT:
                 for s in (-0.4, 0.4): self.spawn(SPLIT[m["aux"]], m["x"] + s, m["y"], m["z"])
-            drops = [(name, n) for name, lo, hi in (BODY[body][2] if loot else ()) for n in [random.randint(lo, hi)] if n]
+            drops = [(name, n) for name, lo, hi in ([*BODY[body][2], *ALSO.get(m["aux"], ())] if loot else ()) for n in [random.randint(lo, hi)] if n]
             if self.mods: drops = self.mods.fire("mob_death", mob=self.mods.mob(eid, m), by_player=loot, drops=drops).drops
             for name, n in drops: self.drop(name, n, (math.floor(m["x"]), math.floor(m["y"]), math.floor(m["z"])))
             return

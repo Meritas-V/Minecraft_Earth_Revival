@@ -124,3 +124,46 @@ dropper:0 | Dropper | @dropper:3
 fish:1 | Raw Salmon | @salmon:0
 fish:2 | Clownfish | @clownfish:0
 fish:3 | Pufferfish | @pufferfish:0
+
+# The vanilla mobs (25 Dec).
+spawn_egg:14 | Wolf | Loyal to whoever has a bone, so maybe catch a skeleton
+spawn_egg:16 | Mooshroom | A cow that stood still for too long.
+spawn_egg:19 | Bat | Sleeps upside down. Watch your head when it flies
+spawn_egg:20 | Iron Golem | 3 blocks up might save you...for now...
+spawn_egg:21 | Snow Golem | Two hearts yet won't back down. True hero
+spawn_egg:23 | Horse | Long face, long story.
+spawn_egg:24 | Donkey | Carries your things and judges you for them.
+spawn_egg:25 | Mule | Best of both parents - one can hope such is the case.
+spawn_egg:26 | Skeleton Horse | Skipped every meal.
+spawn_egg:27 | Zombie Horse | No fatigue to slow it down, just keeps riding
+spawn_egg:29 | Llama | Hit it and you'll drown in spit
+spawn_egg:31 | Dolphin | Knows where the treasure is. Is not telling.
+spawn_egg:36 | Zombie Pigman | Peaceful until you are not. And it has friends.
+spawn_egg:38 | Enderman | "Eye contact final boss"
+spawn_egg:39 | Silverfish | Neither silver nor fish.
+spawn_egg:40 | Cave Spider | Poison in them fangs
+spawn_egg:41 | Ghast | Cries like a baby, shoots like a cannon.
+spawn_egg:42 | Magma Cube | A slime that chose violence.
+spawn_egg:43 | Blaze | The reason to bring snowballs.
+spawn_egg:44 | Zombie Villager | Still has a job, technically.
+spawn_egg:46 | Stray | Got lost in the snow, now it's going to catch you lacking
+spawn_egg:47 | Husk | The perfect lifeform needed a special stone to live in the sun. This guy doesn't
+spawn_egg:48 | Wither Skeleton | WILL make you suffer...a lot...
+spawn_egg:49 | Guardian | *fish noises as it mows you down with a laser*
+spawn_egg:50 | Elder Guardian | *giant fish noises as it mows you down with a laser*
+spawn_egg:52 | Wither | "You are strong, child... but I am beyond strength" - the lich in adventure time
+spawn_egg:54 | Shulker | Is it a box? Knock and see.
+spawn_egg:55 | Endermite | Small, purple and angry about it.
+spawn_egg:57 | Vindicator | HERE'S JOHNNY
+spawn_egg:58 | Phantom | Go to bed.
+spawn_egg:59 | Ravager | What you get when a cow goes to the gym.
+spawn_egg:74 | Sea Turtle | In no hurry whatsoever.
+spawn_egg:75 | Cat | You do not own it. It owns you.
+spawn_egg:104 | Evoker | Makes teeth come out of the floor. In theory.
+spawn_egg:105 | Vex | Worse than mosquitos???
+spawn_egg:108 | Pufferfish | Touch it and perish
+spawn_egg:110 | Drowned | Forgot how to swim, did not let that stop it.
+spawn_egg:112 | Cod | Fish. Just fish.
+spawn_egg:113 | Panda | Eats bamboo, falls over, repeats.
+spawn_egg:114 | Pillager | Pew pew pew
+spawn_egg:115 | Villager | Hrmm.

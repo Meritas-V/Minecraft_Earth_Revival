@@ -203,9 +203,10 @@ chorus_plant 240 0.4 W - 0
 # blocks that are never given out as items (liquids, fire, portals, tech blocks, crops/attached blocks that need their own item)
 UNPLACEABLE = {7, 8, 9, 10, 11, 31, 32, 62, 74, 75, 106, 120, 124, 175, 207, 240, 43, 157, 181}
 
+import newblocks
 BLOCK_ID = {}          # name -> legacy id
 BLOCK = {}             # legacy id -> dict(name, hard, kind, drop, tier)
-for _ln in ROWS.strip().splitlines():
+for _ln in ROWS.strip().splitlines() + newblocks.ROWS:      # 25 Dec: also the ones above 255
     _n, _i, _h, _k, _d, _t = _ln.split()
     BLOCK_ID[_n] = int(_i)
     BLOCK[int(_i)] = {"name": _n, "hard": float(_h), "kind": _k, "drop": _d, "tier": int(_t)}
@@ -224,6 +225,7 @@ VARIANTS = {
 # meta bits that are NOT part of the item (orientation / top-half / age): drop aux = meta & mask
 MASK = {"log": 3, "log2": 3, "leaves": 3, "leaves2": 1, "stone_slab": 7, "wooden_slab": 7, "stone_slab2": 7, "double_plant": 7, "anvil": 0, "quartz_block": 3,
         "sapling": 7, "stone": 7, "planks": 7, "dirt": 1}
+VARIANTS.update({n: list(v) for n, v in newblocks.VARIANTS.items()}); MASK.update(newblocks.MASK)
 
 # ---------------------------------------------------------------- non-block items (Bedrock 1.14 names; items_client.json + recipes of the APK)
 _TIERS = [("wooden", "wood", 2), ("stone", "stone", 4), ("iron", "iron", 6), ("golden", "gold", 2), ("diamond", "diamond", 8)]
@@ -270,7 +272,7 @@ def _add(name, aux, typ, cat, legacy=None):
 
 NATURE_BLOCKS = {"sapling", "leaves", "leaves2", "red_flower", "yellow_flower", "tallgrass", "double_plant", "cactus", "vine", "waterlily", "brown_mushroom",
                  "red_mushroom", "sponge", "hay_block", "grass", "dirt", "podzol", "mycelium", "snow", "snow_layer", "ice", "packed_ice", "clay", "sand", "gravel",
-                 "log", "log2", "pumpkin", "melon_block", "web", "deadbush", "grass_path"}
+                 "log", "log2", "pumpkin", "melon_block", "web", "deadbush", "grass_path"} | newblocks.NATURE
 if FULL:
     for _i, _b in sorted(BLOCK.items()):
         if _i in UNPLACEABLE: continue

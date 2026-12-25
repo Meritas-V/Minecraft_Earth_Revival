@@ -2,15 +2,17 @@
 Pure logic. The Bedrock server hands in get(x,y,z) -> (id, meta), apply({cell: (id, meta)}) and pop(cell, id).
 Bit meanings are Bedrock's classic block data."""
 import heapq, math, time
+import newblocks
 DOOR_ITEM = {"wooden_door": 64, "iron_door": 71, "spruce_door": 193, "birch_door": 194, "jungle_door": 195, "acacia_door": 196, "dark_oak_door": 197}
 DOORS = set(DOOR_ITEM.values())
 TRAPS, GATES, BUTTONS, PLATES = {96, 167}, {107, 183, 184, 185, 186, 187}, {77: 1.0, 143: 1.5}, {70, 72, 147, 148}
+TRAPS |= newblocks.TRAPS; PLATES |= newblocks.PLATES; BUTTONS.update({b: 1.5 for b in newblocks.BUTTONS})
 LEVER, WIRE, TORCH_ON, TORCH_OFF, LAMP_OFF, LAMP_ON, RS_BLOCK = 69, 55, 76, 75, 123, 124, 152
 IRON = {71, 167}                                              # only redstone opens these
 DROPS = {**{b: n for n, b in DOOR_ITEM.items()}, WIRE: "redstone", TORCH_OFF: "redstone_torch", LAMP_ON: "redstone_lamp", 83: "reeds"}
 PARTS = DOORS | TRAPS | GATES | set(BUTTONS) | PLATES | {LEVER, WIRE, TORCH_ON, TORCH_OFF, LAMP_OFF, LAMP_ON, RS_BLOCK}
 FACE = {0: (0, -1, 0), 1: (0, 1, 0), 2: (0, 0, -1), 3: (0, 0, 1), 4: (-1, 0, 0), 5: (1, 0, 0)}
-THIN = {0, 6, 8, 9, 10, 11, 20, 27, 28, 31, 32, 37, 38, 39, 40, 50, 51, 59, 63, 65, 66, 68, 78, 83, 106, 171, 175} | (PARTS - {RS_BLOCK, LAMP_OFF, LAMP_ON})   # carry no power, nothing sticks to them
+THIN = {0, 6, 8, 9, 10, 11, 20, 27, 28, 31, 32, 37, 38, 39, 40, 50, 51, 59, 63, 65, 66, 68, 78, 83, 106, 171, 175} | newblocks.THIN | (PARTS - {RS_BLOCK, LAMP_OFF, LAMP_ON})   # carry no power, nothing sticks to them
 def add(p, d): return (p[0] + d[0], p[1] + d[1], p[2] + d[2])
 def around(p): return [add(p, d) for d in FACE.values()]
 def heading(yaw):
@@ -40,9 +42,9 @@ def place_meta(bid, aux, face, yaw, high, pitch=0.0):
     if bid in (86, 91): return (h + 2) & 3
     if bid == 145: return (h + 1) & 3 | (aux & 12)                              # anvil: its long side across your view
     if bid in SLABS: return (aux & 7) | (8 if top else 0)
-    return None
-STAIRS = {53, 67, 108, 109, 114, 128, 134, 135, 136, 156, 163, 164, 180, 203}
-SLABS = {44, 158, 182}
+    return newblocks.meta(bid, aux, face, h, top, pitch) if bid > 255 else None
+STAIRS = {53, 67, 108, 109, 114, 128, 134, 135, 136, 156, 163, 164, 180, 203} | newblocks.STAIRS
+SLABS = {44, 158, 182} | newblocks.SLABS
 
 class Redstone:
     def __init__(self, get, apply, pop, log): self.get, self.apply, self.pop, self.log = get, apply, pop, log; self.reset()

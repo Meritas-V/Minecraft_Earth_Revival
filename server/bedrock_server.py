@@ -956,6 +956,7 @@ def send_world(requested):
         chunks = [pk_full_chunk(cx, cz, payload) for cz in range(-r, r + 1) for cx in range(-r, r + 1)]
     if SEND_CHUNKS:
         for i in range(0, len(chunks), 2): send_me(*chunks[i:i+2])
+        if TERRAIN and FLOOR: send_extra(send_me, again=(1, 4, 10))
     if SEND_SPAWN:
         if SPAWN_DELAY > 0:
             log(f"   PlayStatus(PlayerSpawn) will be sent in {SPAWN_DELAY:.0f}s")
@@ -1000,6 +1001,11 @@ def rids_in_order(m):
     return {k: v for k, v in m.items() if k.startswith("0:") or k in keep}
 try: rid_map = rids_in_order(json.load(open(RID_FILE)))
 except Exception: pass
+# 25 Dec: the game wrote down all its numbers (newblocks.py). Blocks with data of their own (beds, signs, skulls...) are only drawn when that data follows their chunk, so those keep going out as a chunk.
+import newblocks
+WITH_DATA = {25, 26, 29, 33, 36, 52, 54, 63, 68, 84, 116, 117, 118, 119, 130, 137, 138, 140, 144, 146, 149, 150, 176, 177, 188, 189, 199, 205, 209, 218, 219, 250, 252}
+NUMBERS = newblocks.rids() if os.environ.get("BEDROCK_CLIENT_IDS", "1") != "0" else {}
+rid_map.update({k: [r] for k, r in NUMBERS.items() if int(k.split(":")[0]) not in WITH_DATA | {0}})
 
 # ---- buildplates (plates.py): the backend writes which plate was opened, it is loaded when the game logs in ----
 import plates
@@ -1041,7 +1047,7 @@ RS = interact.Redstone(lambda x, y, z: (WORLD.get_block(x, y, z), get_meta(x, y,
 # ---- chests (containers.py) ----
 import containers
 def chest_item(eid, name, n, x, y, z):
-    key, aux = itemdefs.split(name); iid = DROP_ITEM_IDS.get(key, itemdefs.BLOCK_ID.get(key))
+    key, aux = itemdefs.split(name); iid = item_number(key)
     return pk_add_item(eid, iid, aux, n, x, y, z) if iid is not None else None
 CHESTS = containers.Chests(lambda *p: send_game(*p), log, chest_item, mobs.pk_remove, lambda eid, x, y, z: mobs.pk_move(eid, x, y, z, 0.0),
                            lambda name, n, cell: drop_item(name, n, cell), lambda n, x, y, z: send_game(mobs.pk_sound(n, x, y, z)))
@@ -1173,7 +1179,15 @@ def change_dimension(name):
     send_game(pk_play_status(3))
 
 def resend_chunk(x, z):
-    send_game(pk_full_chunk(x >> 4, z >> 4, WORLD.payload(x >> 4, z >> 4)))
+    send_game(pk_full_chunk(x >> 4, z >> 4, WORLD.payload(x >> 4, z >> 4))); send_extra(send_game, (x >> 4, z >> 4))
+def send_extra(send, chunk=None, again=(0.6, 2.5)):
+    """the blocks a chunk cannot hold, right after it and once more a little later (the game may still be busy unpacking the chunk)"""
+    def go():
+        l = [pk_update_block(*p, rid_map[k][0]) for p, v in list(WORLD.extra.items()) if (chunk is None or (p[0] >> 4, p[2] >> 4) == chunk) and (k := f"{v[0]}:{v[1]}") in rid_map]
+        for i in range(0, len(l), 100): send(*l[i:i + 100])
+    if not WORLD.extra: return
+    go()
+    for t in again: later(t, go)
 
 BUILD_OUTSIDE = os.environ.get("BEDROCK_BUILD_OUTSIDE", "0") == "1"   # 1 = allow placing blocks outside the plate box (floating, in the loaded area)
 FAST = os.environ.get("BEDROCK_FAST", "1") != "0"               # place = tiny UpdateBlock packet (needs the client's runtime id, learnt from taps) instead of resending the whole chunk
@@ -1192,6 +1206,7 @@ def send_block(x, y, z, bid, meta=0):
         log(f"   AIRTEST removal #{air_n[0]} at ({x},{y},{z}) uses air candidate rid {rid}")
     if FAST and rid:
         send_game(pk_update_block(x, y, z, rid)); return "UpdateBlock"
+    if bid > 255: log(f"   block {bid}:{meta} has no number (client_ids.json), only a stand-in is shown")
     resend_chunk(x, z); return "chunk resend"
 
 RESYNC_INV = Mine("RESYNC_INV", [0.0])
@@ -1199,7 +1214,8 @@ def resync_target(ev, why=""):
     """the client places a held block locally the moment you tap; if the server does NOT place it (hold, drag, refused) send the real block back so no ghost block stays on the client"""
     try:
         hb = ev.get("held", 0)
-        if not (0 < hb < 256 and hb != 58): return
+        hb = newblocks.block(hb)
+        if not hb or hb == 58: return
         dx, dy, dz = FACE_OFF.get(ev["face"], (0, 1, 0)); tx, ty, tz = ev["x"] + dx, ev["y"] + dy, ev["z"] + dz
         if not (WORLD.y0 <= ty < terrain.H): return
         send_block(tx, ty, tz, WORLD.get_block(tx, ty, tz))
@@ -1242,7 +1258,7 @@ def hud_reselect():
         if s is None or not bid: return
         sv = json.load(open(CUR.save, encoding="utf-8")); hb = sv.get("hotbar", [])
         cnt = hb[s]["count"] if s < len(hb) and hb[s] else 1
-        pkt = b"\x1f" + wr_varint(1) + wr_varint(zz32(bid)) + wr_varint(zz32(cnt & 0xff)) + b"\x00\x00\x00\x00" + bytes([s, s, 0])
+        pkt = b"\x1f" + wr_varint(1) + wr_varint(zz32(newblocks.item(bid))) + wr_varint(zz32(cnt & 0xff)) + b"\x00\x00\x00\x00" + bytes([s, s, 0])
         send_game(pkt); log(f"   HUD: re-selected hotbar slot {s} (block {bid}) so it stays highlighted in interact mode")
     except Exception as e: log(f"   hud_reselect failed: {e!r}")
 def handle_equip(pkt):
@@ -1258,7 +1274,7 @@ def handle_equip(pkt):
         if win == 0: HELD["iid"] = iid
         eaten = (iid, cnt, pkt[-2]) if win == 0 else None        # iid 0, count 0 = that was the last one
         if ITEMFX == "hand" and win == 0 and iid: hand_echo(iid, pkt[-2])
-        if 0 < iid < 256 and iid != 58: HELD["block"] = iid; HELD["slot"] = pkt[-2]; log(f"   hotbar: selected block item {iid} -> will place legacy block {iid}")
+        if newblocks.block(iid) not in (0, 58): iid = HELD["block"] = newblocks.block(iid); HELD["slot"] = pkt[-2]; log(f"   hotbar: selected block item {iid} -> will place legacy block {iid}")
         else:
             HELD["block"] = None; HELD["slot"] = pkt[-2]      # 11 Dec: a tool/food/empty slot is selected -> interact taps place nothing
             if iid: log(f"   hotbar: selected item {iid} (not a block) -> nothing to place")
@@ -1301,7 +1317,7 @@ def handle_tap(pkt):
                 except Exception: continue
                 if all(abs(v) < 2000 for v in f) and 0 <= f[1] < 400 and (pkt[-1] & 0x80) == 0: i = j; break
             else: raise ValueError("held item stack not understood: " + hx(pkt[i:], 40))
-            if 0 < held < 256 and held != 58: HELD["block"] = held        # a block item in the hotbar: remember it for placing (58 = crafting table crashes the client)
+            if newblocks.block(held) not in (0, 58): HELD["block"] = newblocks.block(held)        # a block item in the hotbar: remember it for placing (58 = crafting table crashes the client)
         if True:
             fl = struct.unpack("<6f", pkt[i:i+24]); i += 24; HELD["high"] = fl[4] - math.floor(fl[4]) > 0.5
             rid, i = rd_varint(pkt, i)
@@ -1329,7 +1345,7 @@ NEEDS_TOOL = {1, 4, 14, 15, 16, 21, 22, 24, 41, 42, 45, 49, 56, 57, 73, 87, 133,
 DEFAULT_HARD = 1.5
 BREAK_SCALE = float(os.environ.get("BEDROCK_BREAK_SCALE", "1.0"))   # 1.0 = vanilla by-hand times; lower = faster
 BREAK_MAX = float(os.environ.get("BEDROCK_BREAK_MAX", "12.0"))       # cap in seconds until tools exist
-PLANTS = {6, 31, 32, 37, 38, 39, 40, 83, 175}
+PLANTS = {6, 31, 32, 37, 38, 39, 40, 83, 175} | newblocks.PLANTS
 FALLING = {12, 13}
 
 def break_seconds(bid, tool=None):
@@ -1490,7 +1506,7 @@ liq_dirty = set()    # chunks to resend after this tick
 def liq_kind(b): return "w" if b in (8, 9) else ("l" if b in (10, 11) else None)
 def get_meta(x, y, z):
     if not 0 <= y < terrain.H: return 0
-    _, d = WORLD.chunk(x >> 4, z >> 4); return d[((x & 15) * 16 + (z & 15)) * terrain.H + y]
+    return WORLD.get_meta(x, y, z)
 def liq_sched(x, y, z, kind=None):
     k = kind or liq_kind(WORLD.get_block(x, y, z))
     if k is None: return
@@ -1634,7 +1650,7 @@ DROPFX_DOWN = float(os.environ.get("BEDROCK_DROPFX_DOWN", "6"))   # blocks below
 def dropfx(x, y, z, key):
     if not DROPFX or not PLAYER["pos"]: return
     name, aux = itemdefs.split(key)
-    iid = DROP_ITEM_IDS.get(name, itemdefs.BLOCK_ID.get(name))
+    iid = item_number(name)
     if iid is None: log(f"   dropfx: no item id for {key}, no animation"); return
     px, py, pz = PLAYER["pos"]
     try: gpk_send(wr_varint(0x88) + struct.pack("<ii", iid, aux) + struct.pack("<ffffff", x + 0.5, y + 0.5, z + 0.5, px, py - DROPFX_DOWN, pz) + wr_varint(ITEMFX_ACTOR), f"DROPFX 0x88 {key} (id {iid}:{aux}) from ({x},{y},{z}) to ({px:.1f},{py - DROPFX_DOWN:.1f},{pz:.1f})")
@@ -1671,10 +1687,11 @@ DROPMODE = os.environ.get("BEDROCK_DROPMODE", "item")
 DROP_WAIT = float(os.environ.get("BEDROCK_DROP_WAIT", "0.8"))    # seconds it lies there
 DROP_FLY = float(os.environ.get("BEDROCK_DROP_FLY", "0.9"))      # seconds the flight takes
 drops, drop_id = {}, [900000]
+def item_number(name): b = itemdefs.BLOCK_ID.get(name); return DROP_ITEM_IDS.get(name, b if b is None else newblocks.item(b))
 def pk_item(iid, aux, n): return wr_varint_s(iid) + wr_varint_s((aux << 8) | n) + b"\x00\x00" + wr_varint_s(0) + wr_varint_s(0)      # same layout the client sends in MobEquipment
 def pk_add_item(eid, iid, aux, n, x, y, z): return b"\x0f" + wr_varint64_s(eid) + wr_varint(eid) + pk_item(iid, aux, n) + struct.pack("<6f", x, y, z, 0, 0, 0) + wr_varint(0) + b"\x00"
 def drop_item(name, cnt, pos):
-    key, aux = itemdefs.split(name); iid = DROP_ITEM_IDS.get(key, itemdefs.BLOCK_ID.get(key))
+    key, aux = itemdefs.split(name); iid = item_number(key)
     if pos is None or iid is None or DROPMODE != "item" or not DROPFX or not PLAYER["pos"]:
         if pos is not None: dropfx(*pos, name)
         give_item(name, cnt); return
@@ -1973,8 +1990,8 @@ def act(kind, ev):
         elif RS.use(cell): resync_target(ev, "(used the block instead of placing)")
         elif nm in PLACE_ITEM: place_special(nm, *cell, ev["face"])
         elif mob: place_mob(mob, ev["x"], ev["y"], ev["z"], ev["face"])
-        elif 0 < hb < 256 and hb != 58:
-            HELD["block"] = hb; HELD["aux"] = ev.get("aux", 0); do_place(ev["x"], ev["y"], ev["z"], ev["face"])
+        elif newblocks.block(hb) not in (0, 58):
+            hb = HELD["block"] = newblocks.block(hb); HELD["aux"] = ev.get("aux", 0); do_place(ev["x"], ev["y"], ev["z"], ev["face"])
             _dx, _dy, _dz = FACE_OFF.get(ev["face"], (0, 1, 0))
             if WORLD.get_block(ev["x"] + _dx, ev["y"] + _dy, ev["z"] + _dz) != hb: resync_target(ev, "(placement refused)")
         elif PLACE_DEFAULT: do_place(ev["x"], ev["y"], ev["z"], ev["face"])
@@ -2076,7 +2093,7 @@ def show_world():
     me = CUR; log(f"   {me.name} joins, {len(others())} already there")
     MOBS.show(send_me)
     for eid, d in drops.items():
-        key, aux = itemdefs.split(d["item"][0]); iid = DROP_ITEM_IDS.get(key, itemdefs.BLOCK_ID.get(key))
+        key, aux = itemdefs.split(d["item"][0]); iid = item_number(key)
         if iid is not None: send_me(pk_add_item(eid, iid, aux, min(d["item"][1], 64), *d["p"]))
     for p in others(): meet(p); as_player(p, meet, me)
 def read_login(pkt):

@@ -102,6 +102,11 @@ CODE_PATCHES = [
      "code cave #3: null-safe entry for the VisualTree walker: if node==NULL return, else run the original prologue and continue at 0x1d551b4"),
     (0x1D551B0, [0xD10283FF], [0x17c847e4],
      "VisualTree walker @0x1d551b0 (called by LayoutManager::update on the 'Background screen loading' thread): jump to cave #3 (crash #5: fault addr 0x64, tree root NULL)"),
+    # ---- 25 Dec: the journal stayed on 'Updating journal, please wait...' ----
+    # 0x26f7c18 says 'still loading' while (challenge data not refreshed) or (journal pages not built) or (another counter). The pages are built, the challenge part never gets ready here.
+    # Now only the pages count: ldr x0,[x0,#0xc0] ; ldrb w0,[x0,#8] ; ret  (notes MENUS_NOTES.txt section 19)
+    (0x25F7C18, [0xA9BF7BF3, 0x394A2408, 0x350000A8], [0xF9406000, 0x39402000, 0xD65F03C0],
+     "journal loading test @0x26f7c18: waits only for the journal itself"),
 ]
 
 
@@ -574,13 +579,15 @@ def server_files():
         for p in sorted(top.rglob("*")):
             rel = p.relative_to(top)
             if CLEAN and top.name == "server" and personal(rel): continue
+            if CLEAN and top.name == "mods" and rel.parts[0] == "new_mobs": continue          # a pile of eggs, only for trying them out
             if p.is_file() and not skip(rel) and (rel.parts[0] != "logs" or p.name == "rid_map.json"): yield "assets/earth/files/" + where + rel.as_posix(), p.read_bytes(), True
     if CLEAN:
         for n, what in FRESH.items(): yield "assets/earth/files/MinecraftEarth_local/server/" + n, json.dumps(what, indent=1).encode(), True
         print("  clean: none of your own saves, plates and places are in this app")
     names = ROOT.parent / "Recompiled" / "data" / "packets.json"                                      # only nicer names in the log
     if names.exists(): yield "assets/earth/files/Recompiled/data/packets.json", names.read_bytes(), True
-    for p in sorted((ROOT / "server" / "static" / "genoasvc").glob("genoa-*.mcpack")): yield "assets/earth/static/genoasvc/" + p.name, p, False
+    p = ROOT / "server" / "static" / "genoasvc" / json.loads((ROOT / "server" / "responses" / "genoasvc" / "GET_api_v1.1_resourcepacks_2020.1217.02_default.json").read_text(encoding="utf-8"))["result"][0]["relativePath"]      # only the pack the server hands out, each is over 120 MB
+    print("  resource pack:", p.name); yield "assets/earth/static/genoasvc/" + p.name, p, False
 
 
 def main():
