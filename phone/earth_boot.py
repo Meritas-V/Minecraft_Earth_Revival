@@ -111,7 +111,10 @@ def run(name):
     exec(code, m.__dict__)
 def keeper():
     import select, signal
-    os.makedirs(SERVER + "/logs", exist_ok=True); log_to("phone_last.txt"); t0 = time.time(); say("Python", sys.version.split()[0], "on", os.uname().machine)
+    os.makedirs(SERVER + "/logs", exist_ok=True)
+    try: os.replace(SERVER + "/logs/place_last.txt", SERVER + "/logs/place_before.txt")       # written by native\\place_plate.c
+    except OSError: pass
+    log_to("phone_last.txt"); t0 = time.time(); say("Python", sys.version.split()[0], "on", os.uname().machine)
     try: install()
     except Exception as e: say("putting the files in place failed:", repr(e))
     env = dict(os.environ); c = certificates()

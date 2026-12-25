@@ -555,12 +555,19 @@ ITEMFX_ARC_B = [float(v) for v in os.environ.get("BEDROCK_ITEMFX_ARC_B", "1.2,0.
 ITEMFX_TARGET = os.environ.get("BEDROCK_ITEMFX_TARGET", "0") == "1"                                       # 1 = the old long flight to the tapped block
 ITEMFX_ACTOR = int(os.environ.get("BEDROCK_ITEMFX_ACTOR", "1"))
 PLAYER = Mine("PLAYER", {"pos": None, "pitch": 0.0, "yaw": 0.0})
+def note_where():
+    """every 3 s: where the phone is, seen from the middle of the plate (16 blocks = 1 m). For the log a friend can send, see report.py"""
+    now = time.time()
+    if now - PLAYER.get("noted", 0) < 3: return
+    PLAYER["noted"] = now; x, y, z = PLAYER["pos"]; ps = WORLD.plate[2] if WORLD.plate else 0
+    log(f"   WHERE phone at ({x:.1f},{y:.1f},{z:.1f}) blocks, {math.hypot(x, z) / 16:.2f} m from the middle of the {ps}x{ps} plate, {(y - PLATE_Y) / 16:+.2f} m above its bottom, pitch {PLAYER['pitch']:.0f}")
 def track_move(pkt):
     try:
         _, i = rd_varint(pkt, 1)
         x, y, z, pitch, yaw, _h = struct.unpack_from("<6f", pkt, i)
         if abs(x) < 5000 and abs(y) < 5000 and abs(z) < 5000: PLAYER["pos"] = (x, y, z); PLAYER["t"] = time.time(); PLAYER["pitch"] = pitch; PLAYER["yaw"] = yaw
         spin_note_move()
+        note_where()
     except Exception: pass
 def cam_basis():
     """forward / right / up unit vectors from the last MovePlayer (Bedrock convention: yaw 0 looks +z, pitch positive looks down)"""
@@ -2047,6 +2054,7 @@ def world_tick():
     if drops: drops_tick()
     if CHESTS.open_now: CHESTS.tick()
     if LIFE["on"]: RS.tick({(math.floor(m["x"]), math.floor(m["y"] + 0.01), math.floor(m["z"])) for m in MOBS.live.values()})
+_cut = [0.0]
 def tick_all():
     run_later()
     for p in list(PLAYERS):
@@ -2055,6 +2063,9 @@ def tick_all():
         try: as_player(p, tick_input)
         except Exception as e: log(f"   input tick error ({p.name}) {e!r}")
     try: as_player(next((p for p in PLAYERS if p.on), HOST), world_tick)
+    except PermissionError:                                             # the app is not on the screen: Android cuts it off from the network, also from itself. Said once per 60 s
+        if time.time() - _cut[0] > 60: log("   the game is in the background, Android lets nothing through")
+        _cut[0] = time.time()
     except Exception as e: log(f"   world tick error {e!r}")
 
 # ---------- the other players (25 Dec) ----------

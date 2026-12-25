@@ -153,6 +153,13 @@ def add_trees(g, out):
         i = f"genoa:{old}_tappable_map"; meta["vignettes"][swap(i)] = [swap(v) for v in meta["vignettes"][i]]; meta["tags"]["Tree_Oak"].append(swap(i))
     out["tappables/tappable_metadata.json"] = json.dumps(meta, indent=1).encode(); print("new trees to tap:", ", ".join(TREES))
 
+def fits(name, b):
+    """The game cannot copy a file whose size is an exact multiple of 8192 bytes: installing the pack fails and it is downloaded again at every start. Such files get a few bytes more."""
+    if not b or len(b) % 4096: return b
+    if name.endswith(".png"):                                      # a small text block in front of the end mark, any program skips it
+        import struct, zlib
+        k = b.rindex(b"IEND") - 4; c = b"tEXtComment\0size"; return b[:k] + struct.pack(">I", len(c) - 4) + c + struct.pack(">I", zlib.crc32(c)) + b[k:]
+    return b + (b"\n" if name.endswith((".json", ".lang", ".txt", ".material")) else b"\0")
 def answer(version):
     a = json.loads(ANSWER.read_text(encoding="utf-8")); r = a["result"][0]; r["resourcePackVersion"] = version; r["parsedResourcePackVersion"] = [int(x) for x in version.split(".")]; r["relativePath"] = f"genoa-{version}.mcpack"
     ANSWER.write_text(json.dumps(a, indent=1), encoding="utf-8"); print("the server now hands out pack", version)
@@ -178,7 +185,7 @@ def main():
     part = STATIC / "new_pack.tmp"
     with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as z:
         for i in zg.infolist():
-            if i.filename[len("genoa/"):] not in out: z.writestr(i, zg.read(i))
-        for n, b in sorted(out.items()): z.writestr("genoa/" + n, b)
+            if i.filename[len("genoa/"):] not in out: z.writestr(i, fits(i.filename, zg.read(i)))
+        for n, b in sorted(out.items()): z.writestr("genoa/" + n, fits(n, b))
     os.replace(part, STATIC / f"genoa-{NEW}.mcpack"); print(f"genoa-{NEW}.mcpack: {len(out) - 2} new files, {(STATIC / f'genoa-{NEW}.mcpack').stat().st_size >> 20} MB"); answer(NEW)
 if __name__ == "__main__": main()

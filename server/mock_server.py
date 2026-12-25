@@ -281,6 +281,11 @@ def make_handler(label):
         def _handle(self):
             body = read_body(self)
             path_only = self.path.split("?")[0]
+            if path_only == "/log" and self.command == "GET":        # for friends without a cable, see report.py
+                import report
+                try: page = report.page()
+                except Exception as e: page = repr(e).encode()
+                self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(page))); self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(page); return
             try:
                 body_txt = body.decode("utf-8")
             except UnicodeDecodeError:
