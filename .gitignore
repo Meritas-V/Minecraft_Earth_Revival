@@ -28,3 +28,7 @@ server/previews/
 patch/own/
 phone/runtime/
 phone/*.tar.gz
+server/journal.json
+server/activity.jsonl
+server/invite.json
+server/guests/

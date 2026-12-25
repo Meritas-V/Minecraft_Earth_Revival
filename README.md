@@ -22,6 +22,8 @@ It is a work in progress and a reverse-engineering project, so expect rough edge
 - The map: real ground around you from OpenStreetMap, with roads, water, forests and raised buildings. Areas you have been to work without internet, made-up land everywhere else
 - Tappables: trees, mounds, animals and chests around you, with loot and three rarities
 - Adventure crystals that open private adventures, daily and endless challenges, a store with generated buildplates, renaming plates
+- Journal and activity log, descriptions for the items that had none
+- Multiplayer over a phone hotspot or the same Wi-Fi: invite by QR code, up to 3 guests, everybody keeps his own items. Tested with one phone and a simulated guest on a laptop (`server/fake_player.py`, `server/test_multiplayer.py`)
 - Mods: small Python scripts for the server, see `mods/README.md`
 - Our own C code inside the game (`native/`): store tabs, plate names, lighter previews, building colours, starting the server
 - Standalone app: Python and both servers inside the APK
@@ -31,8 +33,8 @@ It is a work in progress and a reverse-engineering project, so expect rough edge
 - Pistons, hoppers and similar blocks can be placed but do nothing
 - Crafting tables on a plate crash the client, so the server refuses them
 - Double chests, tool durability
-- Missing descriptions for a few items
-- Journal, boosts and potions, seasons, multiplayer
+- Boosts and potions, seasons
+- Multiplayer between two real phones is untested (see above)
 
 ## Not included
 
@@ -62,6 +64,7 @@ Needs Python 3.14 on the PC. Do steps 1, 2 and 4, then:
 
 1. `python phone/get_python.py` (once): gets Python for Android from python.org.
 2. `build_apk.bat 127.0.0.1` with the same switches plus `--with-server`.
+   Add `--clean` for a build to give to somebody else: a fresh start, none of your own saves, plates or places.
 
 The servers start and stop with the game, saves stay in the app when you install a new version over it, and files in
 `Android/data/com.mojang.minecraftearth/files/earth_in` are copied over the server folder at the next start.

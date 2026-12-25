@@ -148,6 +148,7 @@ def handle(method, path, body_text):
                 if c["id"] == tk["id"]: c["state"] = "Completed"
             d["slots"] = [c for c in d["slots"] if c["id"] != tk["id"]]; d["v"] = max(int(time.time()), d["v"] + 1); store(d); d = refresh()
         print(f"           [challenge] collected: {', '.join(f'{k} {n}' for n, k in tk['reward']['items'])}, {tk['reward']['rubies']} rubies (now {sv['rubies']})", flush=True)
+        import journal; journal.log("ChallengeCompleted", tk["reward"]["items"], tk["reward"]["rubies"], duration="PersonalTimed", referenceId=tk["ref"])
         up = {"challenges": d["v"], "inventory": d["v"]}; return 200, env({"token": token(tk), "updates": up}, **up)
     m = re.match(BASE + r"/challenges/continuous/([0-9a-fA-F-]{36})/remove$", path)
     if m:

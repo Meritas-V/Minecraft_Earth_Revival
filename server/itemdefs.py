@@ -367,3 +367,27 @@ if __name__ == "__main__":
 PACK_ID = {"adventure_crystal_common": "4f16a053-4929-263a-c91a-29663e29df76", "adventure_crystal_uncommon": "81a84b7e-928f-7157-254c-6543e90dbc59",
            "adventure_crystal_rare": "123dd088-ba76-71ce-b40c-2f05b948f303", "adventure_crystal_epic": "1d549957-68d0-730a-56f3-d33996738d84",
            "adventure_crystal_legendary": "d4a33ef6-baf2-3e1c-eeb4-d382f61868bb"}
+
+# ---------------------------------------------------------------- rarity
+# The word and the colour the game shows for an item (loot screen 030aa5cc reads it from the catalog). Not in a list = Common.
+RARE = {
+    "Uncommon": """iron_ore gold_ore lapis_ore redstone_ore quartz_ore iron_ingot gold_ingot dye:4 quartz iron_block lapis_block redstone_block coal_block slime_ball slime leather saddle name_tag lead book bookshelf painting frame compass clock
+        bucket shears bow shield fishing_rod flint_and_steel boat boat:1 boat:2 boat:3 boat:4 boat:5 minecart chest_minecart hopper_minecart tnt_minecart minecartFurnace rail golden_rail detector_rail activator_rail hopper dispenser dropper observer
+        piston sticky_piston repeater comparator daylight_detector redstone_lamp noteblock tnt anvil cauldron campfire iron_door iron_trapdoor iron_bars obsidian mossy_cobblestone packed_ice magma glowstone glowstone_dust soul_sand nether_wart
+        nether_wart_block nether_brick nether_brick_fence nether_brick_stairs red_nether_brick end_stone end_bricks purpur_block purpur_stairs prismarine prismarine:1 prismarine:2 prismarine_shard prismarine_crystals sponge sponge:1 mycelium podzol
+        buttercup gunpowder spider_eye fermented_spider_eye magma_cream blaze_powder rabbit_foot rabbit_hide speckled_melon cake pumpkin_pie rabbit_stew mushroom_stew beetroot_soup clownfish pufferfish fish:2 fish:3 turtle_helmet lit_pumpkin
+        chorus_fruit chorus_fruit_popped chorus_flower horsearmorleather horsearmoriron bone_block hay_block bed heavy_weighted_pressure_plate light_weighted_pressure_plate trapped_chest fireball banner_pattern""",
+    "Rare": """golden_carrot diamond_ore emerald emerald_ore gold_block ender_pearl ender_eye blaze_rod ghast_tear phantom_membrane nautilus_shell sea_lantern end_rod enchanting_table brewing_stand ender_chest experience_bottle horsearmorgold""",
+    "Epic": """diamond golden_apple emerald_block horsearmordiamond end_crystal dragon_breath heart_of_the_sea trident""",
+    "Legendary": """diamond_block golden_apple:1 netherStar beacon elytra""",
+}
+_RARITY = {k: r for r, t in RARE.items() for k in t.split()}
+_BY_WORD = [("iron_", "Uncommon"), ("golden_", "Uncommon"), ("chainmail_", "Rare"), ("diamond_", "Epic"), ("record_", "Rare")]
+def rarity(key):
+    name = split(key)[0]
+    if name.startswith("adventure_crystal_"): return name[18:].capitalize()
+    if key in _RARITY: return _RARITY[key]
+    if name == "spawn_egg":
+        n = int(split(key)[1])
+        return "Uncommon" if n < 256 else "Rare" if n >= 5000 else "Uncommon"
+    return next((r for w, r in _BY_WORD if name.startswith(w)), "Common")

@@ -142,7 +142,7 @@ def gameplay_metadata():
     return {"worldId": p["id"], "gameplayMode": c["mode"],
             "offset": {"x": o[0], "y": o[1], "z": o[2]}, "dimension": p["dimension"], "blocksPerMeter": float(c["bpm"]),
             "surfaceOrientation": p["surfaceOrientation"], "isFullSize": bool(c["fullsize"]),
-            "templateId": p["id"], "rarity": "Common",
+            "templateId": p["id"], "rarity": "Common", "playerJoinCode": __import__("guests").invite_text(),         # the text of the QR code on the invite screen
             "breakableItemToItemLootMap": {},
             "snapshotOptions": {"snapshotWorldStorage": "None", "snapshotTriggerConditions": "None"}}
 
@@ -168,7 +168,7 @@ def handle(method, path):
     if method == "GET" and p == "/api/v1.1/buildplates":
         return 200, {"result": [plate(e, n, True) for n, e in enumerate(plates.load())], "expiration": None, "continuationToken": None, "updates": {}}
     if method == "POST" and re.match(r"^/api/v1\.1/multiplayer/buildplate/[0-9a-fA-F-]+(/play)?/instances$", p):
-        e = plates.set_active(p.split("/")[5])
+        e = plates.set_active(p.split("/")[5]); __import__("guests").new_invite()
         print(f"           [plate] opening {e['key']} {e['size']}x{e['size']} {e['type']}", flush=True)
         return 200, {"result": instance(p), "expiration": None, "continuationToken": None, "updates": {}}
     return None

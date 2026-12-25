@@ -205,6 +205,7 @@ def collect(kind, bid, body):
         inv.append({"id": out["itemId"], "amount": amt})
     ns = empty_slot(kind); ns["streamVersion"] = slot.get("streamVersion", 0) + 1
     put_slot(sv, bid, ns); store(sv)
+    if out and n: import journal; journal.log("CraftingJobCompleted" if kind == "crafting" else "SmeltingJobCompleted", [[n, amt]])
     print(f"           -> {kind} {bid[:8]} collected {inv}", flush=True)
     # Rewards parser (FUN_01bc67a8): experiencePoints, rubies, level are INTS (optional keys; null/{} => "not a number"),
     # inventory = [GrantedItem {id: uuid, amount: int}]. Omit level.
@@ -267,11 +268,11 @@ def character_profile():
 
 def handle(method, path, body_text):
     sv = None
-    import buildplates, adventures, challenges, tappables, store as shop
+    import buildplates, adventures, challenges, tappables, journal, guests, store as shop
     if method == "POST" and path == "/api/v1.1/mod/plate-name":              # our own code in the app: "<plate>|<new name>"
         import plates; tag, _, new = (body_text or "").partition("|"); p = plates.rename(tag, new)
         print(f"           [name] {tag.split('-')[0]}: " + (f"now called '{p['name']}'" if p else "not saved, unknown plate or empty name"), flush=True); return (200 if p else 400), env(bool(p))
-    r = shop.handle(method, path, body_text) or adventures.handle(method, path, body_text) or challenges.handle(method, path, body_text) or tappables.handle(method, path, body_text)
+    r = shop.handle(method, path, body_text) or adventures.handle(method, path, body_text) or challenges.handle(method, path, body_text) or tappables.handle(method, path, body_text) or journal.handle(method, path, body_text) or guests.handle(method, path, body_text)
     if r: return r
     r = buildplates.handle(method, path)
     if r:

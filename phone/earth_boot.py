@@ -20,7 +20,7 @@ class Finder:
 sys.meta_path.insert(0, Finder)
 import os, time
 SERVER = HOME + "/MinecraftEarth_local/server"
-STATE = ("player_save.json", "player_state.json", "plates.json", "active_plate.json", "adventure.json", "challenges.json", "stats_web.json", "stats_plate.json", "store.json", "tappables.json", "logs/rid_map.json")
+STATE = ("player_save.json", "player_state.json", "plates.json", "active_plate.json", "adventure.json", "challenges.json", "stats_web.json", "stats_plate.json", "store.json", "tappables.json", "journal.json", "activity.jsonl", "logs/rid_map.json")
 STATE_DIRS = ("saves", "mapdata")
 def say(*a): print(time.strftime("%H:%M:%S"), "[phone]", *a, flush=True)
 def is_state(rel): return rel in STATE or rel.split("/")[0] in STATE_DIRS

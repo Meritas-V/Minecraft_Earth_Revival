@@ -339,6 +339,26 @@ def patch_lang(data):
     return b"\n".join(out)
 
 
+ITEM_TEXTS = Path(__file__).resolve().parent / "item_texts.txt"
+def add_item_texts(data):
+    """our own item descriptions out of item_texts.txt, for the items the game has none for -> data, how many"""
+    have = dict(l.split(b"=", 1) for l in data.replace(b"\r", b"").split(b"\n") if l.startswith(b"item.description.") and b"=" in l)
+    name = lambda k: ("item.description." + k.strip().replace(":", ".")).encode(); new = {}
+    for no, l in enumerate(ITEM_TEXTS.read_text(encoding="utf-8-sig").split("\n"), 1):
+        l = l.strip()
+        if not l or l.startswith("#"): continue
+        p = [x.strip() for x in l.split("|", 2)]
+        if len(p) != 3: sys.exit(f"item_texts.txt line {no}: needs  item | name | text")
+        if p[2]: new[name(p[0])] = p[2]
+    out = {}
+    for k, t in new.items():
+        v = t.encode()
+        if t.startswith("@"): v = have.get(name(t[1:])) or new.get(name(t[1:]), "").encode()
+        if v: out[k] = v
+    lines = [l for l in data.split(b"\n") if l.split(b"=", 1)[0] not in out]; end = b"\r\n" if b"\r\n" in data else b"\n"
+    return b"\n".join(lines).rstrip() + end + b"".join(k + b"=" + v + end for k, v in out.items()), len(out)
+
+
 def patch_ui_defs(data):
     txt = data.decode("utf-8")
     anchor = '    "ui/store_common.json",'
@@ -530,6 +550,14 @@ def patch_lib(data, ip):
 # --with-server: the whole server goes into the app and runs there (notes OWN_CODE_NOTES.txt section 10). Use it with the address 127.0.0.1 = "this phone".
 # Needs --own-code (native\\phone_server.c starts it) and phone\\runtime (python phone\\get_python.py, once).
 WITH_SERVER = "--with-server" in sys.argv
+# --clean: for giving the app to somebody else. None of your saves, plates, names, places or saved map: a fresh start with a little survival kit.
+CLEAN = "--clean" in sys.argv
+PERSONAL = {"player_save.json", "player_state.json", "plates.json", "active_plate.json", "adventure.json", "challenges.json", "stats_web.json", "stats_plate.json", "tappables.json", "journal.json", "activity.jsonl", "invite.json"}
+FRESH = {"player_save.json": {"hotbar": [None] * 7, "owned": {"log": 16, "bread": 5, "torch": 16, "wooden_pickaxe": 1, "wooden_axe": 1, "wooden_shovel": 1, "wooden_sword": 1}},
+         "plates.json": [{"key": "start1", "size": 16, "type": "overworld", "seed": 4711, "style": "plains", "gen": 2}, {"key": "start2", "size": 24, "type": "overworld", "seed": 815, "style": "forest", "gen": 2}, {"key": "start3", "size": 24, "type": "overworld", "seed": 1909, "style": "mountains", "gen": 2}]}
+def personal(rel):
+    """rel = path inside server\\. Of the previews only the ones of store offers go along"""
+    return rel.as_posix() in PERSONAL or rel.parts[0] in ("saves", "mapdata", "guests") or (rel.parts[0] == "previews" and not rel.name.startswith("offer_")) or rel.name.startswith("phone_log")
 ROOT = Path(__file__).resolve().parent.parent
 def server_files():
     """-> (name in the apk, file, may be compressed)"""
@@ -545,7 +573,11 @@ def server_files():
     for top, where in ((ROOT / "server", "MinecraftEarth_local/server/"), (ROOT / "mods", "MinecraftEarth_local/mods/")):
         for p in sorted(top.rglob("*")):
             rel = p.relative_to(top)
+            if CLEAN and top.name == "server" and personal(rel): continue
             if p.is_file() and not skip(rel) and (rel.parts[0] != "logs" or p.name == "rid_map.json"): yield "assets/earth/files/" + where + rel.as_posix(), p.read_bytes(), True
+    if CLEAN:
+        for n, what in FRESH.items(): yield "assets/earth/files/MinecraftEarth_local/server/" + n, json.dumps(what, indent=1).encode(), True
+        print("  clean: none of your own saves, plates and places are in this app")
     names = ROOT.parent / "Recompiled" / "data" / "packets.json"                                      # only nicer names in the log
     if names.exists(): yield "assets/earth/files/Recompiled/data/packets.json", names.read_bytes(), True
     for p in sorted((ROOT / "server" / "static" / "genoasvc").glob("genoa-*.mcpack")): yield "assets/earth/static/genoasvc/" + p.name, p, False
@@ -576,8 +608,9 @@ def main():
                     data = patch_ui_defs(data)
                 elif name == BASE_PACK + "contents.json" and (ICONS or UI_ICONS):
                     data = patch_contents(data)
-                elif NO_TIMER and name in (BASE_PACK + "texts/en_US.lang", BASE_PACK + "texts/en_GB.lang"):
-                    data = patch_lang(data); print("  no-timer texts in", name.rsplit("/", 1)[1])
+                elif name in (BASE_PACK + "texts/en_US.lang", BASE_PACK + "texts/en_GB.lang"):
+                    if NO_TIMER: data = patch_lang(data); print("  no-timer texts in", name.rsplit("/", 1)[1])
+                    if ITEM_TEXTS.exists(): data, n = add_item_texts(data); print(f"  {n} item descriptions of ours in", name.rsplit("/", 1)[1])
                 elif STORE and name == STORE_UI:
                     data = patch_store_ui(data)
                 elif name == NSC:
@@ -614,7 +647,7 @@ def main():
         signed = sorted((tmp / "signed").glob("*.apk"))
         if not signed:
             sys.exit("signing failed: no signed APK was produced")
-        final = OUT / f"MinecraftEarth_{'phone' if WITH_SERVER else ip}{'_owncode' if OWN_CODE else ''}{'_store' if STORE else ''}{'_server' if WITH_SERVER else ''}.apk"
+        final = OUT / f"MinecraftEarth_{'phone' if WITH_SERVER else ip}{'_owncode' if OWN_CODE else ''}{'_store' if STORE else ''}{'_server' if WITH_SERVER else ''}{'_clean' if CLEAN else ''}.apk"
         shutil.copyfile(signed[-1], final)
     print("\nDone. Install this one:", final)
 

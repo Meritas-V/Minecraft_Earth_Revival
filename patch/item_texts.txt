@@ -1,0 +1,126 @@
+# Our own item descriptions (journal and inventory). One line per item:   item | name | text       An empty text is skipped, the name is only for us.
+# @item instead of a text = take the text the game already has for that item.
+
+# Nature
+sponge:0 | Sponge | Water? What water? Makes water go away.
+sponge:1 | Wet Sponge | Maybe dry me off in a furnace?
+grass_path:0 | Grass Path | Shuffle shuffle, keep walking.
+golden_apple:1 | Enchanted Golden Apple | UNLIMITED POWER
+pufferfish:0 | Pufferfish | Touch me, I dare you...
+poisonous_potato:0 | Poisonous Potato | Maybe don't eat this one... MAYBE...
+dried_kelp:0 | Dried Kelp | From the sea to the table, I'm cooked
+sweet_berries:0 | Sweet Berries | Want more? Plant more
+chorus_fruit:0 | Chorus Fruit | Enderman? You can experience being one... just don't expect to pick where you go.
+chorus_fruit_popped:0 | Popped Chorus Fruit | No more being an enderman...
+nether_wart:0 | Nether Wart | Potions? You'll need me when the time comes
+kelp:0 | Kelp | Try drying me first
+bamboo:0 | Bamboo | The limit is the sky
+
+# Construction
+soul_sand:0 | Soul Sand | What happens to those who die in quicksand? Soulsand
+magma:0 | Magma Block | Ouch ouch ouch with every step
+nether_wart_block:0 | Nether Wart Block | Raw potion ingredients but block sized
+red_nether_brick:0 | Red Nether Bricks | Dope hell bricks but red
+stone_slab:7 | Nether Brick Slab | Dope hell bricks slab
+cobblestone_wall:9 | Nether Brick Wall | Dope hell bricks wall
+end_stone:0 | End Stone | Came to another dimension for this
+end_bricks:0 | End Stone Bricks | Bricks from another dimension (not hell this time)
+cobblestone_wall:10 | End Stone Brick Wall | Brick wall from another dimension (not hell slowed+reverb)
+end_rod:0 | End Rod | Put this on a piston of any kind and we're going to have trouble
+chorus_flower:0 | Chorus Flower | Flower thing from another dimension
+ender_chest:0 | Ender Chest | Who even knows where all ender chests lead to? No clue, maybe hop inside to see
+prismarine:0 | Prismarine | Nice thingy here from the depths
+prismarine:1 | Dark Prismarine | Dark shade of nice thingy
+prismarine:2 | Prismarine Bricks | Bricks of nice thingy
+cobblestone_wall:11 | Prismarine Wall | Wall of nice thingy
+seaLantern:0 | Sea Lantern | I promise I'm not an angler fish
+emerald_ore:0 | Emerald Ore | Break for some goodies villagers love
+emerald_block:0 | Emerald Block | Congrats, you're rich
+beacon:0 | Beacon | Did you really kill an undead god for this? Dope
+enchanting_table:0 | Enchanting Table | Ching ching noises, feed me lapis and experience
+red_mushroom_block:0 | Red Mushroom Block | I think my name says it all
+stone_slab:2 | Petrified Oak Slab | This might hurt a bit...
+
+# Equipment
+chainmail_helmet:0 | Chainmail Helmet | Clink clink, I hope you like the rattling of chain
+chainmail_chestplate:0 | Chainmail Chestplate | Clink clink, at least not by your ears
+chainmail_leggings:0 | Chainmail Leggings | Clink clink, good thermal balance
+chainmail_boots:0 | Chainmail Boots | Clink clink, how can your feet even handle this?
+turtle_helmet:0 | Turtle Shell | Turtle :D... what'd you do to the turtle? D:
+horsearmoriron:0 | Iron Horse Armor | Cover that dawg in iron
+horsearmorgold:0 | Gold Horse Armor | Cover that dawg in gold
+horsearmordiamond:0 | Diamond Horse Armor | Cover that dawg in diamond
+shield:0 | Shield | Block away, just watch out for axes
+trident:0 | Trident | Giant sea fork
+elytra:0 | Elytra | NYEOOOOOOOO
+carrotOnAStick:0 | Carrot on a Stick | Pig go BRRRR
+lead:0 | Lead | Drag em away, tie em up, just be careful with the animals
+saddle:0 | Saddle | Hop on and full speed ahead
+name_tag:0 | Name Tag | Anvil + me + entity (try Dinnerbone)
+
+# Items
+netherbrick:0 | Nether Brick | Put me together with my brethren
+blaze_rod:0 | Blaze Rod | Careful, it's hot
+blaze_powder:0 | Blaze Powder | Potion fuel or something, still hot
+ghast_tear:0 | Ghast Tear | Great, ya made em cry...
+fireball:0 | Fire Charge | Careful with this one
+netherStar:0 | Nether Star | Not much, just the heart of an undead god of sorts, meh
+ender_pearl:0 | Ender Pearl | Throw me and watch
+ender_eye:0 | Eye of Ender | Throw me and watch AND follow (might not work in this smaller dimension, oops)
+end_crystal:0 | End Crystal | Don't touch me or I'll BOOOM
+dragon_breath:0 | Dragon's Breath | Kinda stinks of ancient things
+prismarine_shard:0 | Prismarine Shard | Oooo, don't cut yourself with it
+prismarine_crystals:0 | Prismarine Crystals | Glows a bit, maybe more can do something
+nautilus_shell:0 | Nautilus Shell | I sure am not an important item, mhm
+heart_of_the_sea:0 | Heart of the Sea | I sure don't need eight of those unimportant items, mhm
+adventure_crystal_common:0 | Common Adventure Crystal | Pssst, want to go someplace nice? Just bring your sword and a lot of food.
+adventure_crystal_uncommon:0 | Uncommon Adventure Crystal | Pssst, want to go someplace nice? Just bring your sword and a lot of food.
+adventure_crystal_rare:0 | Rare Adventure Crystal | Pssst, want to go someplace nice? Just bring your sword and a lot of food.
+adventure_crystal_epic:0 | Epic Adventure Crystal | Pssst, want to go someplace nice? Just bring your sword and a lot of food.
+adventure_crystal_legendary:0 | Legendary Adventure Crystal | Pssst, want to go someplace nice? Just bring your sword and a lot of food.
+record_13:0 | Music Disc 13 | They haven't removed Herobrine from the updates in a while...
+record_cat:0 | Music Disc Cat | Throw in a jukebox and watch the magic happen
+record_blocks:0 | Music Disc Blocks | Throw in a jukebox and watch the magic happen
+record_chirp:0 | Music Disc Chirp | Throw in a jukebox and watch the magic happen
+record_far:0 | Music Disc Far | Throw in a jukebox and watch the magic happen
+record_mall:0 | Music Disc Mall | Throw in a jukebox and watch the magic happen
+record_mellohi:0 | Music Disc Mellohi | Throw in a jukebox and watch the magic happen
+record_stal:0 | Music Disc Stal | Throw in a jukebox and watch the magic happen
+record_strad:0 | Music Disc Strad | Throw in a jukebox and watch the magic happen
+record_ward:0 | Music Disc Ward | Throw in a jukebox and watch the magic happen
+record_11:0 | Music Disc 11 | They haven't removed Herobrine from the updates in a while...
+record_wait:0 | Music Disc Wait | Throw in a jukebox and watch the magic happen
+emerald:0 | Emerald | Villagers love me, wonder why
+phantom_membrane:0 | Phantom Membrane | Elytras need some fixing, what best for them other than me?
+emptyMap:0 | Empty Map | Canvas for your surroundings
+experience_bottle:0 | Bottle o' Enchanting | *xp orb noises x 1000*
+boat:4 | Acacia Boat | Boat but acacia
+minecartFurnace:0 | Minecart with Furnace | cook and run
+painting:0 | Painting | Walls get a bit more life
+brewing_stand:0 | Brewing Stand | Boosts? Potions? I'm your block
+campfire:0 | Campfire | Cozy... smells of memories
+banner_pattern:0 | Banner Pattern | Looks neat on banners
+
+# the game has these texts under another name
+concretePowder:0 | Concrete Powder | @concrete_powder:0
+concretePowder:1 | Concrete Powder | @concrete_powder:1
+concretePowder:2 | Concrete Powder | @concrete_powder:2
+concretePowder:3 | Concrete Powder | @concrete_powder:3
+concretePowder:4 | Concrete Powder | @concrete_powder:4
+concretePowder:5 | Concrete Powder | @concrete_powder:5
+concretePowder:6 | Concrete Powder | @concrete_powder:6
+concretePowder:7 | Concrete Powder | @concrete_powder:7
+concretePowder:8 | Concrete Powder | @concrete_powder:8
+concretePowder:9 | Concrete Powder | @concrete_powder:9
+concretePowder:10 | Concrete Powder | @concrete_powder:10
+concretePowder:11 | Concrete Powder | @concrete_powder:11
+concretePowder:12 | Concrete Powder | @concrete_powder:12
+concretePowder:13 | Concrete Powder | @concrete_powder:13
+concretePowder:14 | Concrete Powder | @concrete_powder:14
+concretePowder:15 | Concrete Powder | @concrete_powder:15
+cake:0 | Cake | @genoa_cake_item:0
+dispenser:0 | Dispenser | @dispenser:3
+dropper:0 | Dropper | @dropper:3
+fish:1 | Raw Salmon | @salmon:0
+fish:2 | Clownfish | @clownfish:0
+fish:3 | Pufferfish | @pufferfish:0

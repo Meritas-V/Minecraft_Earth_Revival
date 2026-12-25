@@ -20,7 +20,7 @@ AREA = {"landuse": {"forest": "forest", "residential": "private", "farmyard": "p
         "amenity": {"parking": "service", "school": "public", "university": "public", "hospital": "public", "kindergarten": "public"}, "waterway": {"riverbank": "water", "dock": "water"}, "man_made": {"pier": "pier", "breakwater": "mountain", "groyne": "mountain"}}
 STREAM = {"river": 12, "canal": 8, "stream": 3, "ditch": 0, "drain": 0}
 ORDER = ["footpath", "walkway", "service", "minor", "major"]
-_lock, _locks, _mem, _failed, _tiles = threading.Lock(), {}, {}, {}, {}
+_lock, _locks, _mem, _failed, _tiles, _areas = threading.Lock(), {}, {}, {}, {}, {}
 
 def lonlat(x, y, z): n = 1 << z; return x / n * 360 - 180, math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * y / n))))
 def world(lat, lon):
@@ -199,6 +199,25 @@ def draw(tx, ty, things):
         for t in near:
             if t[0] == k: fill(px, here(t[2]), KIND[k])
     return px
+
+def ground(lat, lon):
+    """what the map shows at a place: forest, public, water, mountain, beach... None = nothing special, "" = no data here (yet). Never goes online"""
+    x, y = world(lat, lon); b = (int(x) // PER, int(y) // PER)
+    if b not in _mem and not os.path.isfile(path(*b)): return ""
+    try: things = block(*b)
+    except Busy: return ""
+    if things is None: return ""
+    if b not in _areas:
+        if len(_areas) > 12: _areas.clear()
+        _areas[b] = sorted((t for t in things if not t[1] and t[0] not in ("coast", "house", "big", "tall")), key=lambda t: t[4])
+    for t in _areas[b]:                                                   # smallest first, that is the one drawn on top
+        if t[3][0] <= x <= t[3][2] and t[3][1] <= y <= t[3][3]:
+            n = 0
+            for l in t[2]:
+                for (x0, y0), (x1, y1) in zip(l, l[1:]):
+                    if (y0 > y) != (y1 > y) and x < x0 + (y - y0) * (x1 - x0) / (y1 - y0): n += 1
+            if n & 1: return t[0]
+    return None
 
 # ---------------------------------------------------------------- made-up land
 def noise(x, y, seed):

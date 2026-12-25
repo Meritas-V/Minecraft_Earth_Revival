@@ -14,6 +14,7 @@ NEAR_AROUND = 2                             # 2 = 5x5 small tiles
 AROUND = num("MCE_TAP_TILES", 2)            # tiles in every direction: 2 = 5x5 tiles = the far ones
 RADIUS = num("MCE_TAP_RADIUS", 500)         # metres you can tap
 SLOT = num("MCE_TAP_MINUTES", 10) * 60      # how long one stands there
+MAP_KINDS = num("MCE_TAP_GROUND", 1)        # 0 = the same mix everywhere
 SLOT_NEAR = num("MCE_TAP_NEAR_MINUTES", 4) * 60
 TAPS = {"Common": 3, "Rare": 5, "Epic": 7}  # the pack has pictures for 7 taps
 CHANCE = {"Common": 80, "Rare": 16, "Epic": 4}
@@ -29,8 +30,20 @@ KINDS = {
     "cow": (6, ["cow"], [("beef", 1, 3), ("leather", 1, 3)], ["cow"], []),
     "pig": (6, ["pig"], [("porkchop", 1, 3)], ["pig"], []),
     "sheep": (6, ["sheep"], [("wool", 1, 4), ("muttonraw", 1, 3)], ["sheep"], []),
-    "chest": (5, ["chest"], [("bread", 1, 3), ("torch", 4, 12), ("arrow", 4, 12), ("iron_ingot", 1, 4)], [("gold_ingot", 1, 3), ("redstone", 4, 10), ("bookshelf", 1, 2), ("ender_pearl", 1, 2)], [("diamond", 1, 3), ("adventure_crystal_common", 1, 1), ("golden_apple", 1, 1)]),
+    "gift": (2, ["chest_gift"], [("bread", 2, 5), ("torch", 8, 16), ("cookie", 3, 8), ("bookshelf", 1, 3), ("glowstone", 2, 6)], [("gold_ingot", 2, 5), ("emerald", 1, 3), ("dye:4", 4, 10), ("ender_pearl", 1, 3), ("golden_apple", 1, 1)], [("diamond", 2, 4), ("record_cat", 1, 1), ("golden_apple", 1, 2)]),
+    "chest": (5, ["chest"], [("bread", 1, 3), ("torch", 4, 12), ("arrow", 4, 12), ("iron_ingot", 1, 4)], [("gold_ingot", 1, 3), ("redstone", 4, 10), ("bookshelf", 1, 2), ("ender_pearl", 1, 2)], [("diamond", 1, 3), ("golden_apple", 1, 1)]),
 }
+# what the map shows at the spot decides what is likely there (times the number above, not named = 1), so everything can still turn up everywhere
+GROUND = {"forest": {"tree": 1.6, "birch": 2.2, "spruce": 2.6, "stone": .5, "grass": .5, "cow": .3, "pig": .6, "sheep": .3, "chest": .7},
+          "public": {"grass": 1.5, "chicken": 1.7, "cow": 1.7, "pig": 1.7, "sheep": 1.7, "stone": .4, "spruce": .5},
+          "sport": {"grass": 2, "sheep": 2, "stone": .3, "chest": 1.6}, "beach": {"stone": 2, "grass": 1.5, "tree": .3, "birch": .2, "spruce": .2, "chest": 2.5},
+          "mountain": {"stone": 3, "tree": .4, "birch": .4, "grass": .5, "chest": 1.5}, "restricted": {"stone": 1.5, "chest": 2}, "pier": {"chest": 4, "stone": 2},
+          "private": {"chest": 1.8, "chicken": 1.3, "spruce": .6}}
+def climate(kind, lat):
+    """spruce grows in the north (and far south), oak and birch give way there"""
+    a = abs(lat); return {"spruce": .3 if a < 38 else 1 if a < 52 else 1.5 if a < 60 else 3, "birch": .4 if a < 38 else 1 if a < 66 else 1.5, "tree": 1 if a < 60 else .5}.get(kind, 1)
+CRYSTAL = {"Common": .003, "Rare": .02, "Epic": .10}                                 # chance of an adventure crystal on top, three times that in a chest
+CRYSTAL_KIND = {"common": 70, "uncommon": 20, "rare": 7, "epic": 2.5, "legendary": .5}
 RUBY = {"Common": (.05, 1, 1), "Rare": (.35, 1, 3), "Epic": (1, 3, 8)}              # chance, least, most
 
 def tile_of(lat, lon):
@@ -45,14 +58,28 @@ def mob_item(kind, r):
     if plain and r.random() < .6: pool = plain                 # the normal one more often than the coloured ones
     return (r.choice(pool), 1, 1) if pool else None
 
+_shown = {}
+def ground(lat, lon):
+    if not MAP_KINDS: return None
+    try: import realmap; return realmap.ground(lat, lon)
+    except Exception as ex: print(f"           [tappable] ground: {ex!r}", flush=True); return None
 def one(x, y, k, now):
     """what stands on place k of the tile now. k below 0 = the extra places of the small tiles, they come and go faster"""
     SLOT = SLOT_NEAR if k < 0 else globals()["SLOT"]
     phase = random.Random(f"{x}:{y}:{k}").randrange(SLOT); n = int(now + phase) // SLOT; start = n * SLOT - phase; r = random.Random(f"{x}:{y}:{k}:{n}")
-    fx, fy = r.uniform(.03, .97), r.uniform(.03, .97); kind = r.choices(list(KINDS), [v[0] for v in KINDS.values()])[0]; rarity = r.choices(list(CHANCE), list(CHANCE.values()))[0]
+    tid = str(uuid.uuid5(NS, f"{x}:{y}:{k}:{n}"))
+    if tid in _shown: return _shown[tid]                        # what you see is what you get, also when the map data came in later
+    fx, fy = r.uniform(.03, .97), r.uniform(.03, .97); kind_dice = r.random(); rarity = r.choices(list(CHANCE), list(CHANCE.values()))[0]
     if k < 0: q = (-1 - k) // NEAR; fx, fy = (q % 4 + fx) / 4, (q // 4 + fy) / 4
-    lat, lon = place(x + fx, y + fy); model = r.choice(KINDS[kind][1])
-    return {"id": str(uuid.uuid5(NS, f"{x}:{y}:{k}:{n}")), "tile": f"{x}_{y}", "lat": lat, "lon": lon, "start": start, "end": start + SLOT, "kind": kind, "icon": f"genoa:{model}_tappable_map", "rarity": rarity, "seed": r.random()}
+    lat, lon = place(x + fx, y + fy); g = ground(lat, lon); w = [v[0] * GROUND.get(g, {}).get(kd, 1) * climate(kd, lat) for kd, v in KINDS.items()]; kind_dice *= sum(w)
+    for kind, v in zip(KINDS, w):
+        kind_dice -= v
+        if kind_dice < 0: break
+    if kind == "gift" and rarity == "Common": rarity = "Rare"  # a present is never common
+    model = r.choice(KINDS[kind][1])
+    if len(_shown) > 6000: _shown.clear()
+    _shown[tid] = t = {"ground": g, "id": tid, "tile": f"{x}_{y}", "lat": lat, "lon": lon, "start": start, "end": start + SLOT, "kind": kind, "icon": f"genoa:{model}_tappable_map", "rarity": rarity, "seed": r.random()}
+    return t
 def loot(t):
     """-> [[item, amount]], rubies"""
     import game_state
@@ -64,6 +91,8 @@ def loot(t):
     for g in got:
         if isinstance(g, str): g = mob_item(g, r)
         if g and g[0] in game_state.ITEM_ID: out[g[0]] = out.get(g[0], 0) + (r.randint(g[1], g[2]) if g[2] == 1 or g in best else max(1, round(r.randint(g[1], g[2]) * more)))
+    q = random.Random(f"crystal {t['seed']}")                     # dice of its own, so the rest of the loot stays as it was
+    if q.random() < CRYSTAL[t["rarity"]] * (3 if t["kind"] in ("chest", "gift") else 1): out["adventure_crystal_" + q.choices(list(CRYSTAL_KIND), list(CRYSTAL_KIND.values()))[0]] = 1
     c, a, b = RUBY[t["rarity"]]; return [[k, v] for k, v in out.items()], r.randint(a, b) if r.random() < c else 0
 
 def taken():
@@ -111,6 +140,7 @@ def handle(method, path, body_text):
         stats.add("tap", t["kind"])
         for n, k in items: stats.add("get", n, k)
         d = challenges.refresh()
+    import journal; journal.log("TappableCollected", items, rubies)
     print(f"           [tappable] {t['rarity']} {t['kind']}: {', '.join(f'{k} {n}' for n, k in items)}{f', {rubies} rubies' if rubies else ''}", flush=True)
     tok = {"lifetime": "Transient", "clientType": "redeemtappable", "clientProperties": {}, "validAtTime": None, "expirationTime": None, "rewards": challenges.reward_set({"items": items, "rubies": rubies}), "reason": None}
     up = {"inventory": int(now), "challenges": d["v"]}; return 200, challenges.env({"token": tok, "updates": up}, **up)

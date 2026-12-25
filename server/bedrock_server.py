@@ -7,10 +7,55 @@ MAGIC = bytes.fromhex("00ffff00fefefefefdfdfdfd12345678")
 GUID = 0x1122334455667788
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else int(os.environ.get("MCE_BEDROCK_PORT", "19132"))
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.bind((os.environ.get("MCE_BIND", "0.0.0.0"), PORT))
+BIND = "0.0.0.0" if os.environ.get("EARTH_PHONE") == "1" else os.environ.get("MCE_BIND", "0.0.0.0")      # in the app: open for friends, but only with a ticket (ONLY_HERE)
+s.bind((BIND, PORT))
 t0 = time.time()
-st = {"dseq": 0, "ridx": 0, "oidx": 0, "sid": 0, "client": None, "mtu": 1400}
-splits = {}
+
+# ---------- players (25 Dec: several at once) ----------
+# Everything that exists once per player (connection, position, health, hand, ...) is a Mine: it looks like the dict it was before, but always means the
+# player CUR points at. CUR is set before a packet is handled and before each player's part of a tick, so the code below does not have to know about others.
+_START = {}
+class Player:
+    def __init__(self, n):
+        import copy
+        self.n, self.d = n, {k: copy.deepcopy(v) for k, v in _START.items()}
+        self.guest, self.name, self.uuid, self.skin, self.save, self.state, self.seen, self.equip, self.counts, self.ip = None, "Player", None, None, None, None, time.time(), None, [], None
+    @property
+    def rid(self): return 1000 + self.n                             # what the others call this player (everybody is number 1 for himself)
+    @property
+    def on(self): return self.d["LIFE"]["on"]
+class Mine:
+    def __init__(self, name, start): self.name = name; _START[name] = start; CUR.d[name] = __import__("copy").deepcopy(start)
+    @property
+    def _d(self): return CUR.d[self.name]
+    def __getitem__(self, k): return self._d[k]
+    def __setitem__(self, k, v): self._d[k] = v
+    def __delitem__(self, k): del self._d[k]
+    def __contains__(self, k): return k in self._d
+    def __iter__(self): return iter(self._d)
+    def __len__(self): return len(self._d)
+    def __getattr__(self, k): return getattr(self._d, k)              # get, update, pop, clear, setdefault, items ...
+HOST = CUR = Player(0); PLAYERS = [HOST]                            # HOST = the owner of the plate, always there, also before he connects
+def as_player(p, f, *a):
+    """do something in the name of player p"""
+    global CUR
+    old = CUR; CUR = p; _own_files()
+    try: return f(*a)
+    finally: CUR = old; _own_files()
+def _own_files():
+    if CUR.save: sys.modules["game_state"].SAVE = __import__("pathlib").Path(CUR.save)          # its load() and store() are about the same player
+LATER = []
+def later(secs, f):
+    """like threading.Timer, but in the main loop and for the same player: two threads writing to one connection would break its encryption"""
+    LATER.append((time.time() + secs, CUR, f))
+def run_later():
+    now = time.time()
+    for e in [e for e in LATER if e[0] <= now]:
+        LATER.remove(e)
+        if e[1] in PLAYERS: as_player(e[1], e[2])
+
+st = Mine("st", {"dseq": 0, "ridx": 0, "oidx": 0, "sid": 0, "client": None, "mtu": 1400})
+splits = Mine("splits", {})
 os.makedirs("logs", exist_ok=True)
 
 def _logfile():
@@ -55,7 +100,7 @@ def u64(v): return struct.pack("<Q", v)
 def boolb(v): return b"\x01" if v else b"\x00"
 
 # ---------- RakNet send ----------
-sent_d = {}      # datagram sequence number -> frame bytes, kept until the client ACKs it, so a NACK (lost UDP packet) can be answered
+sent_d = Mine("sent_d", {})      # datagram sequence number -> frame bytes, kept until the client ACKs it, so a NACK (lost UDP packet) can be answered
 def send_dgram(frames_bytes):
     d = bytes([0x84]) + struct.pack("<I", st["dseq"])[:3] + frames_bytes
     sent_d[st["dseq"]] = frames_bytes
@@ -88,7 +133,7 @@ except ImportError: PACKAGE = False                               # the phone: p
 if not PACKAGE: import phonecrypt
 CIPHER = os.environ.get("BEDROCK_CIPHER", "cfb8").lower()      # ctr | cfb8
 ENCRYPT = os.environ.get("BEDROCK_ENCRYPT", "1") != "0"
-enc = {"on": False, "sendctr": 0, "recvctr": 0}
+enc = Mine("enc", {"on": False, "sendctr": 0, "recvctr": 0})
 def b64u(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 def b64u_dec(t): return base64.urlsafe_b64decode(t + "=" * (-len(t) % 4))
 
@@ -132,23 +177,39 @@ try:
     for _k, _v in _pj.items(): PKT_NAMES.setdefault(int(_k), _v["name"].replace("Packet", ""))
 except Exception as _e:
     pass
+# Packets about the world go to everybody in it, the rest only to CUR. 1b, 1f, 27, 91 name somebody: number 1 = CUR himself, that is private.
+SHARED = {0x0d, 0x0e, 0x0f, 0x12, 0x15, 0x19, 0x1a, 0x1b, 0x1f, 0x27, 0x28, 0x3a, 0x7b, 0x91}
+def is_shared(p):
+    return p[0] in SHARED and not (p[0] in (0x1b, 0x1f, 0x27, 0x91) and rd_varint(p, 2 if p[0] >= 0x80 else 1)[0] == 1)
+def others(): return [p for p in PLAYERS if p is not CUR and p.on]
 def send_game(*packets):
+    out = [q for q in packets if is_shared(q)] if len(PLAYERS) > 1 else []
+    if out:
+        for p in others(): as_player(p, send_me, *out)
+    send_me(*packets)
+def send_others(*packets):
+    for p in others(): as_player(p, send_me, *packets)
+def send_me(*packets):
+    if not st["client"]: return
     body = b"".join(wr_varint(len(p)) + p for p in packets)
-    for p in (q for q in packets if q[0] != 0x12): log(f"  >> send packet 0x{p[0]:02x} {PKT_NAMES.get(p[0],'?')} len={len(p)} {hx(p, 40)}")
+    for p in (q for q in packets if q[0] != 0x12): log(f"  >> {who()}send packet 0x{p[0]:02x} {PKT_NAMES.get(p[0],'?')} len={len(p)} {hx(p, 40)}")
     comp = zlib.compress(body)
     if enc["on"]:
         comp = enc["enc"].update(comp + checksum(enc["sendctr"], comp)); enc["sendctr"] += 1
     send_reliable(b"\xfe" + comp)
 
+def who(): return f"[{CUR.name}] " if len(PLAYERS) > 1 else ""
 def pk_play_status(status): return b"\x02" + struct.pack(">i", status)
 
+import game_state
+HOST.save, HOST.state = (os.path.join(os.path.dirname(os.path.abspath(__file__)), n) for n in ("player_save.json", "player_state.json"))
 # ---------- hotbar for the client (10 Dec): GenoaInventoryData (128) is a two-way packet; the client sends it when the inventory closes,
 # and its reader (026eefa4) is what a real game server would use to hand the player's hotbar over. Same JSON shape the client sends. ----------
 SEND_INV = os.environ.get("BEDROCK_SEND_INV", "1") != "0"
 CAT_LOC = {c: ("inventory.category." + c.lower(), n) for c, n in (("Mobs", 1), ("Construction", 2), ("Nature", 3), ("Equipment", 4), ("Items", 5))}   # order of the client's own list (ghidra 0x10973f8..): All 0, Mobs, ..., Invalid 6
 def pk_genoa_inventory():
     here = os.path.dirname(os.path.abspath(__file__))
-    sv = json.load(open(os.path.join(here, "player_save.json"), encoding="utf-8"))
+    sv = json.load(open(CUR.save, encoding="utf-8"))
     import game_state
     sv["hotbar"] = game_state.fit_hotbar(sv)       # 13 Dec: never show more in the hotbar than is owned
     cat = json.load(open(os.path.join(here, "responses", "genoasvc", "GET_api_v1.1_inventory_catalogv3.json"), encoding="utf-8"))["result"]["items"]
@@ -493,7 +554,7 @@ ITEMFX_ARC_A = [float(v) for v in os.environ.get("BEDROCK_ITEMFX_ARC_A", "0.6,0.
 ITEMFX_ARC_B = [float(v) for v in os.environ.get("BEDROCK_ITEMFX_ARC_B", "1.2,0.5,-0.15").split(",")]     # where it ends (forward, near the centre)
 ITEMFX_TARGET = os.environ.get("BEDROCK_ITEMFX_TARGET", "0") == "1"                                       # 1 = the old long flight to the tapped block
 ITEMFX_ACTOR = int(os.environ.get("BEDROCK_ITEMFX_ACTOR", "1"))
-PLAYER = {"pos": None, "pitch": 0.0, "yaw": 0.0}
+PLAYER = Mine("PLAYER", {"pos": None, "pitch": 0.0, "yaw": 0.0})
 def track_move(pkt):
     try:
         _, i = rd_varint(pkt, 1)
@@ -894,15 +955,16 @@ def send_world(requested):
         payload = floor_chunk_payload() if FLOOR else empty_chunk_payload()
         chunks = [pk_full_chunk(cx, cz, payload) for cz in range(-r, r + 1) for cx in range(-r, r + 1)]
     if SEND_CHUNKS:
-        for i in range(0, len(chunks), 2): send_game(*chunks[i:i+2])
+        for i in range(0, len(chunks), 2): send_me(*chunks[i:i+2])
     if SEND_SPAWN:
         if SPAWN_DELAY > 0:
             log(f"   PlayStatus(PlayerSpawn) will be sent in {SPAWN_DELAY:.0f}s")
-            threading.Timer(SPAWN_DELAY, lambda: (log("   >> sending delayed PlayStatus(PlayerSpawn)"), send_game(pk_play_status(3)))).start()
+            later(SPAWN_DELAY, lambda: (log("   >> sending delayed PlayStatus(PlayerSpawn)"), send_game(pk_play_status(3))))
         else:
             send_game(pk_play_status(3))      # 3 = player spawn
             if HURT_ON: LIFE["on"] = True; send_game(pk_health())
-            if MOBS_ON and TERRAIN and WORLD.plate: MOBS.schedule()
+            if others(): show_world()
+            elif MOBS_ON and TERRAIN and WORLD.plate: MOBS.schedule()
             mods_join()
             if CHANGE_DIM in DIMS and CHANGE_DIM != "overworld":
                 threading.Timer(CHANGE_DELAY, lambda: change_dimension(CHANGE_DIM)).start()
@@ -941,14 +1003,25 @@ except Exception: pass
 
 # ---- buildplates (plates.py): the backend writes which plate was opened, it is loaded when the game logs in ----
 import plates
-import mobs, mods, stats
+import mobs, mods, stats as _stats, journal as _journal
+class stats:
+    """what a guest collects is counted on his own phone: we only write it down for him (guests.py)"""
+    def add(*a): CUR.counts.append(["count", *a]) if CUR.guest else _stats.add(*a)
+    flush = _stats.flush
+class journal:
+    def log(what, *a, **k): CUR.counts.append(["log", what]) if CUR.guest else _journal.log(what, *a, **k)
+mobs.stats = stats
 MODS = mods.Loader(log)                                          # 24 Dec: mods (mods.py, folder ..\mods)
 MOBS_ON = os.environ.get("BEDROCK_MOBS", "1") != "0"
 mobs.META = os.environ.get("BEDROCK_MOB_META", "1") != "0"
+def nearest(at=None):
+    """-> the player closest to a place and where he is; without a place: CUR"""
+    now = time.time(); l = [(p, p.d["PLAYER"]["pos"]) for p in ([CUR] if at is None else PLAYERS) if (p.on or at is None) and p.d["PLAYER"]["pos"] and now - p.d["PLAYER"].get("t", 0) < 1.5]
+    return min(l, key=lambda q: math.dist(q[1], at or q[1]), default=(None, None))
 MOBS = mobs.Mobs(lambda *p: send_game(*p), log, lambda: WORLD, terrain.H,
                  event=lambda eid, ev: pk_actor_event(eid, ev), drop=lambda name, n, pos: drop_item(name, n, pos),
-                 player=lambda: PLAYER["pos"] if time.time() - PLAYER.get("t", 0) < 1.5 else None,      # phone went quiet (paused, closed): nobody to attack
-                 hurt_player=lambda *a: hurt_player(*a), hold=lambda eid, iid: b"\x1f" + wr_varint(eid) + pk_item(iid, 0, 1) + b"\x00\x00\x00",      # MobEquipment: item in the mob's hand
+                 player=lambda at=None: nearest(at)[1],      # phone went quiet (paused, closed): nobody to attack
+                 hurt_player=lambda *a: as_player(nearest(MOBS.victim)[0] or CUR, hurt_player, *a), hold=lambda eid, iid: b"\x1f" + wr_varint(eid) + pk_item(iid, 0, 1) + b"\x00\x00\x00",      # MobEquipment: item in the mob's hand
                  give=lambda key: give_item(key, 1), effect=lambda ev, x, y, z, data: pk_level_event(ev, x, y, z, data), mods=MODS)
 # ---- doors, levers, redstone (interact.py) ----
 import interact
@@ -977,14 +1050,14 @@ def store_stack(cell, bid):
     s = HELD.get("slot")
     try:
         import game_state
-        sv = json.load(open(SAVE_PATH, encoding="utf-8")); hb = sv.get("hotbar", []); h = hb[s] if s is not None and s < len(hb) else None
+        sv = json.load(open(CUR.save, encoding="utf-8")); hb = sv.get("hotbar", []); h = hb[s] if s is not None and s < len(hb) else None
         name = game_state.ID_ITEM.get(h["id"]) if h else None
         if not name or h["count"] <= 0: return False
         n = h["count"]
         if not CHESTS.room(cell, bid, name, n): log("   chest is full -> nothing stored"); return True
         o = game_state.owned(sv); o[name] = max(0, o.get(name, 0) - n); sv["owned"] = o; hb[s] = None; sv["hotbar"] = hb
         CHESTS.put(cell, bid, name, n)      # into the chest first: a crash in between may double it, never lose it
-        tmp = SAVE_PATH + ".tmp"; json.dump(sv, open(tmp, "w", encoding="utf-8"), indent=1); os.replace(tmp, SAVE_PATH); send_game(pk_genoa_inventory()); return True
+        tmp = str(CUR.save) + ".tmp"; json.dump(sv, open(tmp, "w", encoding="utf-8"), indent=1); os.replace(tmp, CUR.save); send_game(pk_genoa_inventory()); return True
     except Exception as e: log(f"   storing failed: {e!r}"); return True
 
 # ---- player health (22 Dec). Lives in the ordinary attribute minecraft:health (UpdateAttributes 0x1d, read 0337af4c: uvarint64 id | uvarint count |
@@ -993,10 +1066,10 @@ def store_stack(cell, bid):
 HURT_ON = os.environ.get("BEDROCK_HURT", "1") != "0"
 MAX_HP = 20.0
 STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "player_state.json")
-LIFE = {"hp": MAX_HP, "hit": 0.0, "regen": 0.0, "out": None, "on": False, "eaten": 0.0, "poll": 0.0}      # on = the player is in the world
+LIFE = Mine("LIFE", {"hp": MAX_HP, "hit": 0.0, "regen": 0.0, "out": None, "on": False, "eaten": 0.0, "poll": 0.0})      # on = the player is in the world
 def read_state():
     """player_state.json: health, and eaten = total healing from food so far (the web backend adds to it when you eat)"""
-    try: d = json.load(open(STATE_PATH)); return float(d["health"]), float(d.get("eaten", 0))
+    try: d = json.load(open(CUR.state)); return float(d["health"]), float(d.get("eaten", 0))
     except (OSError, ValueError, KeyError): return None
 def adopt_state():
     d = read_state()
@@ -1007,15 +1080,15 @@ def set_health(hp):
     LIFE["hp"] = max(1.0, min(MAX_HP, hp)); send_game(pk_health()); save_health()      # never 0: 0 health is not handled yet
 def save_health():
     try:
-        with open(STATE_PATH + ".tmp", "w") as fh: json.dump({"health": LIFE["hp"], "eaten": LIFE["eaten"]}, fh)
-        os.replace(STATE_PATH + ".tmp", STATE_PATH)
+        with open(str(CUR.state) + ".tmp", "w") as fh: json.dump({"health": LIFE["hp"], "eaten": LIFE["eaten"]}, fh)
+        os.replace(str(CUR.state) + ".tmp", CUR.state)
     except OSError as e: log(f"   health not saved: {e!r}")
 def end_knockout():
     """left the plate while knocked out: the 4 s never finish, so save full health instead of the 1 health of the knockout"""
     if LIFE["out"]: LIFE["out"] = None; LIFE["hp"] = MAX_HP; save_health(); log("   left while knocked out: saved with full health")
 DEATH_SCREEN = os.environ.get("BEDROCK_DEATH", "1") != "0"      # 0 health ends the visit with the game's own death screen (0x93 reason 2); BEDROCK_DEATH=0 = old 4 s knockout
 HEALTH_TEST = os.environ.get("BEDROCK_HEALTH_TEST") == "1"      # bar test: 20, 15, 10, 5 health, 4 s each, over and over; mobs cannot hurt you
-HTEST = {"next": 0.0, "i": 0}
+HTEST = Mine("HTEST", {"next": 0.0, "i": 0})
 def health_test(now):
     if now < HTEST["next"]: return
     hp = (20, 15, 10, 5)[HTEST["i"] % 4]; HTEST["i"] += 1; HTEST["next"] = now + 4
@@ -1029,11 +1102,11 @@ def hurt_player(kind, dmg, pos, cause):
     log(f"   PLAYER hit for {dmg} by mob type {kind}, {max(left, 0):.0f} health left")
     send_game(wr_varint(0x90) + wr_varint_s(kind) + wr_varint_s(cause) + struct.pack("<4f", dmg, *pos)); set_health(left)
     if left <= 0: MODS.fire("player_death", player=MODS.player(), by=kind)
-    if left <= 0 and DEATH_SCREEN: LIFE["out"] = now + 4; log("   PLAYER died -> death screen, back to the map"); adventure_over(); start_leaving(2); return
+    if left <= 0 and DEATH_SCREEN: LIFE["out"] = now + 4; log("   PLAYER died -> death screen, back to the map"); journal.log("PlayerDied"); adventure_over(); start_leaving(2); return
     if left <= 0: LIFE["out"] = now + 4; MOBS.calm = now + 20; log("   PLAYER knocked out: health comes back in 4 s, hostile mobs leave you alone for 20 s")
 def adventure_over():
     """died in an adventure: nothing is lost, but the place is gone"""
-    if not getattr(WORLD, "adv", None): return
+    if CUR.guest or not getattr(WORLD, "adv", None): return
     try: import adventures; adventures.end("died"); log("   ADVENTURE over, it leaves the map")
     except Exception as ex: log(f"   adventure not ended: {ex!r}")
 def life_tick():
@@ -1052,6 +1125,8 @@ def life_tick():
 
 def load_plate():
     global WORLD
+    if CUR.guest: LIFE["on"] = False; LIFE["out"] = None; LEAVE["at"] = None; adopt_state(); return                       # a guest comes into the world that is there
+    for p in [p for p in PLAYERS if p.guest]: as_player(p, drop_guest, "the host opened a plate anew")
     LIFE["on"] = False; LIFE["out"] = None; LEAVE["at"] = None; adopt_state(); drops_flush()
     if LAYERTEST or not TERRAIN: return
     if WORLD.save_file: WORLD.flush_edits()
@@ -1119,7 +1194,7 @@ def send_block(x, y, z, bid, meta=0):
         send_game(pk_update_block(x, y, z, rid)); return "UpdateBlock"
     resend_chunk(x, z); return "chunk resend"
 
-RESYNC_INV = [0.0]
+RESYNC_INV = Mine("RESYNC_INV", [0.0])
 def resync_target(ev, why=""):
     """the client places a held block locally the moment you tap; if the server does NOT place it (hold, drag, refused) send the real block back so no ghost block stays on the client"""
     try:
@@ -1156,16 +1231,16 @@ def edit_block(x, y, z, bid, meta=0, physics=True, particles=True):
     log(f"   EDIT set ({x},{y},{z}) = legacy {bid}:{meta} via {how}")
     if physics: phys_schedule(x, y, z)
 
-HELD = {"block": None, "slot": None, "aux": 0}      # legacy block id of the hotbar item the player last selected (None = use BEDROCK_PLACE_ID)
+HELD = Mine("HELD", {"block": None, "slot": None, "aux": 0})      # legacy block id of the hotbar item the player last selected (None = use BEDROCK_PLACE_ID)
 
-STATS = {"animate": 0}
+STATS = Mine("STATS", {"animate": 0})
 HUD_RESELECT = os.environ.get("BEDROCK_HUD_RESELECT", "0") == "1"      # after the interact button deselects the hotbar, send the client a MobEquipment for the held block slot so the highlight returns
 HUD_RESELECT_DELAY = float(os.environ.get("BEDROCK_HUD_RESELECT_DELAY", "0.15"))
 def hud_reselect():
     try:
         s, bid = HELD.get("slot"), HELD.get("block")
         if s is None or not bid: return
-        sv = json.load(open(SAVE_PATH, encoding="utf-8")); hb = sv.get("hotbar", [])
+        sv = json.load(open(CUR.save, encoding="utf-8")); hb = sv.get("hotbar", [])
         cnt = hb[s]["count"] if s < len(hb) and hb[s] else 1
         pkt = b"\x1f" + wr_varint(1) + wr_varint(zz32(bid)) + wr_varint(zz32(cnt & 0xff)) + b"\x00\x00\x00\x00" + bytes([s, s, 0])
         send_game(pkt); log(f"   HUD: re-selected hotbar slot {s} (block {bid}) so it stays highlighted in interact mode")
@@ -1178,7 +1253,7 @@ def handle_equip(pkt):
         if win == 0x7d:
             log(f"   HUD tool item {iid} equipped ({ {2258: 'pickup', 2259: 'interact', 2261: 'punch'}.get(iid, '?') } mode)")
             if iid == 2259 and HUD_RESELECT and HELD["block"] and HELD["slot"] is not None:
-                threading.Timer(HUD_RESELECT_DELAY, hud_reselect).start()      # 13 Dec: put the highlight back on the held block slot
+                later(HUD_RESELECT_DELAY, hud_reselect)      # 13 Dec: put the highlight back on the held block slot
             return
         if win == 0: HELD["iid"] = iid
         eaten = (iid, cnt, pkt[-2]) if win == 0 else None        # iid 0, count 0 = that was the last one
@@ -1265,7 +1340,7 @@ def break_seconds(bid, tool=None):
 
 def pk_level_event(ev, x, y, z, data):
     return b"\x19" + wr_varint_s(ev) + struct.pack("<3f", x, y, z) + wr_varint_s(data)
-brk = {"cur": None}
+brk = Mine("brk", {"cur": None})
 
 CRACKS = os.environ.get("BEDROCK_CRACKS", "1") != "0"        # 0 = send no LevelEvent 3600/3601/3602 (sound A/B test)
 PARTICLES = os.environ.get("BEDROCK_PARTICLES", "1") != "0"  # 0 = send no LevelEvent 2001 destroy particles (sound A/B test)
@@ -1293,7 +1368,7 @@ def crack_stage(pos, delta, secs, stamp):
     def freeze():
         if hit["pos"] == pos and hit["last"] == stamp:
             send_game(pk_level_event(3602, x + 0.5, y + 0.5, z + 0.5, 0))
-    t = threading.Timer(secs, freeze); t.daemon = True; t.start()
+    later(secs, freeze)
 
 def start_break(ev):
     x, y, z = ev["x"], ev["y"], ev["z"]
@@ -1503,7 +1578,7 @@ SPIN_WINDOW = float(os.environ.get("BEDROCK_SPIN_WINDOW", "0.35"))
 CHAIN_GAP = float(os.environ.get("BEDROCK_CHAIN_GAP", "0.30"))     # transactions closer than this belong to the same touch
 HOLD_N = int(os.environ.get("BEDROCK_HOLD_N", "3"))
 HOLD_RADIUS = int(os.environ.get("BEDROCK_HOLD_RADIUS", "2"))      # blocks (per axis) the repeats may wander and still count as 'same spot'
-inp = {"burst": [], "spin_t": -99.0, "yaw": None, "held": False}
+inp = Mine("inp", {"burst": [], "spin_t": -99.0, "yaw": None, "held": False})
 
 def note_transform(pkt):
     try:
@@ -1521,7 +1596,7 @@ AXE_BLOCKS = {5, 17, 47, 53, 54, 58, 64, 72, 85, 96, 107, 134, 135, 136, 162, 16
 SHOVEL_BLOCKS = {2, 3, 12, 13, 78, 80, 82, 88, 110, 198, 243}
 import itemdefs
 HIT_CAP = float(os.environ.get("BEDROCK_HIT_CAP", "1.0"))   # one hit never counts for more than this many seconds of progress; the block reset below is at 1.0 s, so 1.0 = progress follows real time (was 0.6, which made blocks break slower than the crack animation)
-hit = {"pos": None, "prog": 0.0, "last": 0.0, "gap": 0.55}      # gap = running average of the seconds between two hits (swing cadence), used to time the crack animation
+hit = Mine("hit", {"pos": None, "prog": 0.0, "last": 0.0, "gap": 0.55})      # gap = running average of the seconds between two hits (swing cadence), used to time the crack animation
 FIRST_HIT_CREDIT = 0.35
 def hit_seconds(bid, held):
     h = HARD.get(bid, DEFAULT_HARD)
@@ -1604,7 +1679,7 @@ def drop_item(name, cnt, pos):
         if pos is not None: dropfx(*pos, name)
         give_item(name, cnt); return
     drop_id[0] += 1; eid = drop_id[0]; p = [pos[0] + 0.5, pos[1] + 0.3, pos[2] + 0.5]
-    drops[eid] = {"p": p, "vy": 0.0, "t": time.time(), "last": time.time(), "from": None, "item": (name, cnt)}
+    drops[eid] = {"p": p, "vy": 0.0, "t": time.time(), "last": time.time(), "from": None, "item": (name, cnt), "who": CUR}
     send_game(pk_add_item(eid, iid, aux, min(cnt, 64), *p))
 def drops_tick():
     now = time.time(); out = []; done = []
@@ -1621,19 +1696,21 @@ def drops_tick():
         else:
             if d["from"] is None: d["from"] = tuple(p)
             k = min(1.0, (age - DROP_WAIT) / DROP_FLY); k2 = k * k * (3 - 2 * k)          # slow start, slow end
-            to = PLAYER["pos"]; to = (to[0], to[1] - DROPFX_DOWN, to[2])
+            if d["who"] not in PLAYERS or not d["who"].on: d["who"] = next((p for p in PLAYERS if p.on), CUR)
+            to = d["who"].d["PLAYER"]["pos"] or p; to = (to[0], to[1] - DROPFX_DOWN, to[2])
             d["p"] = p = [a + (b - a) * k2 for a, b in zip(d["from"], to)]
-            if k >= 1: del drops[eid]; out.append(mobs.pk_remove(eid)); done.append(d["item"]); continue
+            if k >= 1: del drops[eid]; out.append(mobs.pk_remove(eid)); done.append((d["who"], d["item"])); continue
         out.append(mobs.pk_move(eid, *p, 0.0))
     if out: send_game(*out)
-    for it in done: give_item(*it)
+    for who_, it in done: as_player(who_, give_item, *it)
 def drops_flush():
     """the player left: whatever was still lying around goes straight into the save"""
-    left = [d["item"] for d in drops.values()]; drops.clear()
+    mine = [e for e, d in drops.items() if d["who"] is CUR]; left = [drops.pop(e)["item"] for e in mine]
     for it in left: give_item(*it, tell=False)
+    if mine and others(): send_others(*(mobs.pk_remove(e) for e in mine))
 
 # ---- eating on a plate (22 Dec): the client sends ActorEvent 57 while it chews, then MobEquipment for the same slot with one item less. No web call.
-EAT = {"t": 0.0, "slot": None, "n": 0}
+EAT = Mine("EAT", {"t": 0.0, "slot": None, "n": 0})
 def note_eating(pkt):
     try:
         _, i = rd_varint(pkt, 1)
@@ -1644,7 +1721,7 @@ def check_eaten(iid, count, slot):
     if was[0] != slot or count != was[1] - 1 or time.time() - EAT["t"] > 1.5: return
     try:
         import game_state
-        h = json.load(open(SAVE_PATH, encoding="utf-8")).get("hotbar", [])[slot]; key = game_state.ID_ITEM.get(h["id"], "") if h else ""
+        h = json.load(open(CUR.save, encoding="utf-8")).get("hotbar", [])[slot]; key = game_state.ID_ITEM.get(h["id"], "") if h else ""
     except (OSError, ValueError, IndexError): return
     name = itemdefs.split(key)[0]
     if name not in itemdefs.FOOD: return
@@ -1670,7 +1747,7 @@ def give_item(name, cnt, tell=True, count=True):
     try:
         import game_state
         sv = game_state.load(); o = game_state.owned(sv); o[name] = o.get(name, 0) + cnt; sv["owned"] = o; n_hb = to_hotbar(sv, name, cnt)
-        tmp = SAVE_PATH + ".tmp"; json.dump(sv, open(tmp, "w", encoding="utf-8"), indent=1); os.replace(tmp, SAVE_PATH)
+        tmp = str(CUR.save) + ".tmp"; json.dump(sv, open(tmp, "w", encoding="utf-8"), indent=1); os.replace(tmp, CUR.save)
         if tell: send_game(pk_genoa_inventory())
         log(f"   DROP +{cnt} {name} (now {o[name]} in total, {n_hb} into the hotbar)")
         if count: stats.add("get", name, cnt, bool(getattr(WORLD, "adv", None)))
@@ -1678,7 +1755,7 @@ def give_item(name, cnt, tell=True, count=True):
     except Exception as e: log(f"   drop failed: {e!r}"); return False
 
 BREAK_MODE = os.environ.get("BEDROCK_BREAK_MODE", "server")   # client = the client counted the damage itself (catalog health/blockDamage) -> break on the first action=2; server = our own HIT timer
-taps_on = {"pos": None, "n": 0}
+taps_on = Mine("taps_on", {"pos": None, "n": 0})
 def do_break(x, y, z, held=0):
     if BREAK_MODE == "client":
         cur = WORLD.get_block(x, y, z)
@@ -1696,7 +1773,7 @@ def arm_crack_idle(pos, stamp):
         if hit["pos"] == pos and hit["last"] == stamp:
             log(f"   CRACK idle {CRACK_IDLE:.1f}s with no hit -> stop {pos}")
             hit.update(pos=None, prog=0.0); crack_stop(*pos)
-    t = threading.Timer(CRACK_IDLE, fire); t.daemon = True; t.start()
+    later(CRACK_IDLE, fire)
 def do_break_server(x, y, z, held=0):
     cur = WORLD.get_block(x, y, z)
     if is_falling_cell(x, y, z): log("   falling block cannot be broken"); return
@@ -1737,8 +1814,8 @@ SAVE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "player_sav
 CONSUME = os.environ.get("BEDROCK_CONSUME", "1") != "0"
 def save_hotbar(hb):
     try:
-        sv = json.load(open(SAVE_PATH, encoding="utf-8")); sv["hotbar"] = hb
-        tmp = SAVE_PATH + ".tmp"; json.dump(sv, open(tmp, "w", encoding="utf-8"), indent=1); os.replace(tmp, SAVE_PATH)
+        sv = json.load(open(CUR.save, encoding="utf-8")); sv["hotbar"] = hb
+        tmp = str(CUR.save) + ".tmp"; json.dump(sv, open(tmp, "w", encoding="utf-8"), indent=1); os.replace(tmp, CUR.save)
     except Exception as e: log(f"   could not save hotbar: {e!r}")
 ECHO_INV = os.environ.get("BEDROCK_ECHO_INV", "1") == "1"
 def handle_inventory_data(pkt):
@@ -1750,7 +1827,7 @@ def handle_inventory_data(pkt):
         for h in d.get("hotbar", []):
             g = h.get("guid", "")
             hb.append(None if (not h.get("owned") or g.startswith("00000000") or not h.get("count")) else {"count": h["count"], "id": g, "instanceId": None})
-        try: prev = json.load(open(SAVE_PATH, encoding="utf-8")).get("hotbar")
+        try: prev = json.load(open(CUR.save, encoding="utf-8")).get("hotbar")
         except Exception: prev = None
         save_hotbar(hb); log("   hotbar saved from client: " + ", ".join((x["id"][:8] + "x" + str(x["count"])) if x else "-" for x in hb))
         if prev != hb and ECHO_INV:      # 11 Dec: the HUD hotbar only refreshed on the NEXT open -> push the saved state back once per change
@@ -1761,7 +1838,7 @@ def consume_held():
     s = HELD.get("slot")
     if not CONSUME or s is None: return True
     try:
-        sv = json.load(open(SAVE_PATH, encoding="utf-8")); hb = sv.get("hotbar", [])
+        sv = json.load(open(CUR.save, encoding="utf-8")); hb = sv.get("hotbar", [])
         if s >= len(hb) or not hb[s] or hb[s]["count"] <= 0: log(f"   hotbar slot {s} is empty -> no placement"); return False
         hb[s]["count"] -= 1
         try:
@@ -1771,7 +1848,7 @@ def consume_held():
                 o = game_state.owned(sv); o[nm] = max(0, o.get(nm, 0) - 1); sv["owned"] = o
         except Exception as e: log(f"   total not reduced: {e!r}")
         if hb[s]["count"] <= 0: hb[s] = None
-        sv["hotbar"] = hb; tmp = SAVE_PATH + ".tmp"; json.dump(sv, open(tmp, "w", encoding="utf-8"), indent=1); os.replace(tmp, SAVE_PATH); send_game(pk_genoa_inventory()); log(f"   hotbar slot {s}: {hb[s]['count'] if hb[s] else 0} left")
+        sv["hotbar"] = hb; tmp = str(CUR.save) + ".tmp"; json.dump(sv, open(tmp, "w", encoding="utf-8"), indent=1); os.replace(tmp, CUR.save); send_game(pk_genoa_inventory()); log(f"   hotbar slot {s}: {hb[s]['count'] if hb[s] else 0} left")
     except Exception as e: log(f"   consume failed: {e!r}")
     return True
 
@@ -1780,7 +1857,7 @@ def held_mob(ev):
     if ev.get("held") in mobs.HAND_TOOLS or HELD.get("slot") is None: return None
     try:
         import game_state
-        h = json.load(open(SAVE_PATH, encoding="utf-8")).get("hotbar", [])[HELD["slot"]]
+        h = json.load(open(CUR.save, encoding="utf-8")).get("hotbar", [])[HELD["slot"]]
         name, aux = itemdefs.split(game_state.ID_ITEM.get(h["id"], "")) if h else ("", 0)
         return aux if name == "spawn_egg" else None
     except (OSError, ValueError, IndexError): return None
@@ -1795,7 +1872,7 @@ def held_name(ev):
     if ev.get("held") in mobs.HAND_TOOLS or HELD.get("slot") is None: return ""
     try:
         import game_state
-        h = json.load(open(SAVE_PATH, encoding="utf-8")).get("hotbar", [])[HELD["slot"]]
+        h = json.load(open(CUR.save, encoding="utf-8")).get("hotbar", [])[HELD["slot"]]
         return game_state.ID_ITEM.get(h["id"], "") if h else ""
     except (OSError, ValueError, IndexError): return ""
 def place_special(name, x, y, z, face):
@@ -1921,6 +1998,7 @@ def input_event(ev):
             act("hold", f)                                 # long press: fire once, as soon as it is recognised
 
 def tick_input(force=False):
+    """the part of a tick that is about one player: his finger, his health"""
     leave_tick()
     c = brk["cur"]
     if c:
@@ -1928,12 +2006,7 @@ def tick_input(force=False):
         elif time.time() - c["start"] >= c["dur"]: break_finish()
         elif time.time() - c["prog"] >= 0.08:
             c["prog"] = time.time(); crack_progress(*c["pos"], (time.time() - c["start"]) / c["dur"])
-    phys_run()
-    MOBS.tick(); life_tick()
-    if LIFE["on"]: MODS.tick()
-    if drops: drops_tick()
-    if CHESTS.open_now: CHESTS.tick()
-    if LIFE["on"]: RS.tick({(math.floor(m["x"]), math.floor(m["y"] + 0.01), math.floor(m["z"])) for m in MOBS.live.values()})
+    life_tick()
     b = inp["burst"]
     if not b: return
     if not force and time.time() - b[-1]["t"] < CHAIN_GAP + 0.02: return       # touch may still continue
@@ -1949,6 +2022,100 @@ def tick_input(force=False):
         for _e in b: resync_target(_e, "(drag)")
         log(f"   INPUT ignored: {len(b)} touch events that wander across blocks (drag), not a tap or hold")
 
+def world_tick():
+    """the part that belongs to nobody: falling blocks, water, mobs, items, chests, redstone. Runs in the name of the first player who is there"""
+    phys_run()
+    MOBS.tick()
+    if LIFE["on"]: MODS.tick()
+    if drops: drops_tick()
+    if CHESTS.open_now: CHESTS.tick()
+    if LIFE["on"]: RS.tick({(math.floor(m["x"]), math.floor(m["y"] + 0.01), math.floor(m["z"])) for m in MOBS.live.values()})
+def tick_all():
+    run_later()
+    for p in list(PLAYERS):
+        if not p.d["st"]["client"]: continue
+        if p.guest and time.time() - p.seen > GUEST_QUIET: log(f"   {p.name} went quiet"); as_player(p, drop_guest, "nothing heard any more"); continue
+        try: as_player(p, tick_input)
+        except Exception as e: log(f"   input tick error ({p.name}) {e!r}")
+    try: as_player(next((p for p in PLAYERS if p.on), HOST), world_tick)
+    except Exception as e: log(f"   world tick error {e!r}")
+
+# ---------- the other players (25 Dec) ----------
+# PlayerList 3f (write 03356d50, entry 03357194, skin 037d80ec) must come first, AddPlayer 0c (write 0334ef6c) looks the id up in it. Then MovePlayer 13 (write 015c73ac), MobEquipment 1f, Animate 2c.
+GUEST_QUIET = float(os.environ.get("BEDROCK_GUEST_QUIET", "30"))
+def wr_uuid(u): return struct.pack("<QQ", u.int >> 64, u.int & (1 << 64) - 1)
+def plain_skin():
+    px = b"".join(bytes([60 + x * 2, 120, 200 - y * 2, 255]) for y in range(64) for x in range(64))
+    return {"id": "earth.plain", "patch": '{"geometry":{"default":"geometry.humanoid.custom"}}', "w": 64, "h": 64, "data": px, "geometry": "", "anim": ""}
+def wr_skin(k):
+    u = lambda v: struct.pack("<I", v); t = lambda v: wr_bytes(v if isinstance(v, bytes) else v.encode())
+    return t(k["id"]) + t(k["patch"]) + u(k["w"]) + u(k["h"]) + t(k["data"]) + u(0) + u(0) + u(0) + t("") + t(k["geometry"]) + t(k["anim"]) + b"\0\0\0" + t("") + t(k["id"])
+def pk_player_list(p): return b"\x3f\x00" + wr_varint(1) + wr_uuid(p.uuid) + wr_varint64_s(p.rid) + wr_string(p.name) + wr_string("") + wr_string("") + wr_skin(p.skin or plain_skin())
+def pk_player_gone(p): return b"\x3f\x01" + wr_varint(1) + wr_uuid(p.uuid)
+def pk_add_player(p):
+    d = p.d["PLAYER"]; x, y, z = d["pos"] or (0.5, 5.0, 0.5)
+    return (b"\x0c" + wr_uuid(p.uuid) + wr_string(p.name) + wr_varint64_s(p.rid) + wr_varint(p.rid) + wr_string("") + struct.pack("<9f", x, y - EYES, z, 0, 0, 0, d["pitch"], d["yaw"], d["yaw"])
+            + wr_varint_s(0) + wr_varint(0) + wr_varint(0) * 5 + struct.pack("<q", p.rid) + wr_varint(0) + wr_string(""))      # empty hand, no extra data, adventure settings (5 numbers + whose), nobody rides, device
+EYES = 1.62                                                       # MovePlayer speaks of the eyes, AddPlayer of the feet
+def show_move(pkt):
+    if not LIFE["on"] or not others(): return
+    try: _, i = rd_varint(pkt, 1); f = pkt[i:i + 24]; struct.unpack("<6f", f)
+    except (IndexError, struct.error): return
+    send_others(b"\x13" + wr_varint(CUR.rid) + f + b"\x00\x01" + wr_varint(0))
+def show_hand(pkt):
+    try: _, i = rd_varint(pkt, 1)
+    except IndexError: return
+    CUR.equip = b"\x1f" + wr_varint(CUR.rid) + pkt[i:]
+    if LIFE["on"]: send_others(CUR.equip)
+def meet(p):
+    """CUR gets to see player p"""
+    send_me(pk_player_list(p)); send_me(pk_add_player(p))
+    if p.equip: send_me(p.equip)
+def show_world():
+    """somebody comes in while the world is already running: everything that is not in the chunks"""
+    me = CUR; log(f"   {me.name} joins, {len(others())} already there")
+    MOBS.show(send_me)
+    for eid, d in drops.items():
+        key, aux = itemdefs.split(d["item"][0]); iid = DROP_ITEM_IDS.get(key, itemdefs.BLOCK_ID.get(key))
+        if iid is not None: send_me(pk_add_item(eid, iid, aux, min(d["item"][1], 64), *d["p"]))
+    for p in others(): meet(p); as_player(p, meet, me)
+def read_login(pkt):
+    """name and looks out of the login: a chain of signed pieces with the name, then one with the skin. Without them: a plain skin"""
+    import uuid
+    CUR.uuid = uuid.uuid4()
+    try:
+        _, i = rd_varint(pkt, 5); n = struct.unpack_from("<I", pkt, i)[0]; chain = json.loads(pkt[i + 4:i + 4 + n])["chain"]; i += 4 + n
+        for c in chain: CUR.name = json.loads(b64u_dec(c.split(".")[1])).get("extraData", {}).get("displayName") or CUR.name
+    except Exception as e: log(f"   no name in the login: {e!r}"); return
+    try:
+        n = struct.unpack_from("<I", pkt, i)[0]; k = json.loads(b64u_dec(pkt[i + 4:i + 4 + n].decode().split(".")[1])); b64 = lambda v: base64.b64decode(k.get(v) or "")
+        w, h, px = int(k.get("SkinImageWidth") or 0), int(k.get("SkinImageHeight") or 0), b64("SkinData")
+        if w * h * 4 != len(px) or not px: w, h = {8192: (64, 32), 16384: (64, 64), 65536: (128, 128)}.get(len(px), (0, 0))
+        if w: CUR.skin = {"id": k.get("SkinId") or "earth.own", "patch": b64("SkinResourcePatch").decode() or plain_skin()["patch"], "w": w, "h": h, "data": px, "geometry": (b64("SkinGeometryData") or b64("SkinGeometry")).decode(), "anim": b64("SkinAnimationData").decode()}
+        log(f"   {CUR.name}, skin {w}x{h}, login says: {', '.join(sorted(k))[:300]}")
+    except Exception as e: log(f"   no skin in the login: {e!r}")
+
+# ---------- guests ----------
+TICKETS = {}                                                      # ip -> ticket, made by the door (guests.py) after the right invite code
+def player_for(dst):
+    """who sent this? A connection keeps its player. A new one from an address with a ticket is a guest, everything else is the host. None = not let in"""
+    for p in PLAYERS:
+        if p.d["st"]["client"] == dst: return p
+    t = TICKETS.get(dst[0])
+    if t:
+        old = next((p for p in PLAYERS if p.guest is t), None)
+        if old: PLAYERS.remove(old)                              # he starts over from another port
+        p = Player(max(q.n for q in PLAYERS) + 1); p.guest, p.save, p.state, p.name, p.ip = t, t["save"], t["state"], t.get("name") or "Guest", dst[0]
+        PLAYERS.append(p); t["player"] = p; log(f"   a guest connects: {p.name} from {dst[0]}"); return p
+    return HOST
+ONLY_HERE = os.environ.get("MCE_GUESTS_ONLY", os.environ.get("EARTH_PHONE", "0")) == "1"          # the server lives on the host's own phone: whoever comes from outside needs a ticket
+def forget_guest():
+    if CUR.guest and CUR in PLAYERS: PLAYERS.remove(CUR); CUR.guest["gone"] = True
+def drop_guest(why):
+    log(f"   {CUR.name} is sent home: {why}")
+    if LIFE["on"]: start_leaving(); LEAVE["at"] = 1; leave_tick()
+    forget_guest()
+
 def handle_player_action(pkt):
     try:
         i = 1
@@ -1962,7 +2129,7 @@ def handle_player_action(pkt):
 # ---- leaving a plate (22 Dec). The client asks with GenoaDisconnectRequest 0x92 and shows "Cleaning up blocks..." until it is let go:
 # 0x93 GenoaDisconnectStart (byte reason) puts the player in the "disconnecting" state, then 0x86 GenoaDisconnect (read 03294198) finishes it
 # (view<DisconnectPacket, PlayerDisconnectingState> 02972140 needs both, in that order) and the client closes the connection itself.
-LEAVE = {"at": None}
+LEAVE = Mine("LEAVE", {"at": None})
 LEAVE_DELAY = float(os.environ.get("BEDROCK_LEAVE_DELAY", "0.7"))
 def pk_disconnect_start(reason=1): return wr_varint(0x93) + bytes([reason])          # 1 = the player chose to leave, 2 = died
 def pk_genoa_disconnect():
@@ -1970,20 +2137,32 @@ def pk_genoa_disconnect():
     return wr_varint(0x86) + b"\0" * 7 + struct.pack("<I", 0) + b"\0" + struct.pack("<I", 0) + b"\0\0" + struct.pack("<I", 0) + b"\0" + struct.pack("<i", 6) + b"\0"
 def start_leaving(reason=1):
     if LEAVE["at"]: return
+    if reason == 1 and getattr(WORLD, "adv", None) and not CUR.guest:
+        try: import adventures; adventures.played()
+        except Exception as ex: log(f"   adventure not written down: {ex!r}")
     log("   player wants to leave the plate -> saving and letting go" if reason == 1 else "   ending the visit: player died")
-    mods_left(); LEAVE["at"] = time.time() + LEAVE_DELAY; LIFE["on"] = False; end_knockout()
-    try: drops_flush(); MOBS.reset(); WORLD.flush_edits() if WORLD.save_file else None
+    mods_left(); LEAVE["at"] = time.time() + LEAVE_DELAY; out_of_world()
+    send_me(pk_disconnect_start(reason))
+def out_of_world():
+    """CUR is no longer in the world: left, died or gone. With the host the visit is over for everybody"""
+    was = LIFE["on"]; LIFE["on"] = False; end_knockout()
+    try: drops_flush()
+    except Exception as e: log(f"   drops not saved: {e!r}")
+    if CUR.guest:
+        if was: send_others(pk_remove_actor(CUR.rid), pk_player_gone(CUR)); log(f"   {CUR.name} left the plate")
+        return
+    try: MOBS.reset(); WORLD.flush_edits() if WORLD.save_file else None
     except Exception as e: log(f"   save on leave failed: {e!r}")
-    send_game(pk_disconnect_start(reason))
+    for p in others(): as_player(p, start_leaving)
 def leave_tick():
-    if LEAVE["at"] and time.time() >= LEAVE["at"]: LEAVE["at"] = None; send_game(pk_genoa_disconnect())
+    if LEAVE["at"] and time.time() >= LEAVE["at"]: LEAVE["at"] = None; send_me(pk_genoa_disconnect())
 
 def on_game_packet(pkt):
     pid = pkt[0]
     log(f"<< game packet 0x{pid:02x} {PKT_NAMES.get(pid,'?')} len={len(pkt)} {hx(pkt, 48)}")
     open(f"logs/bs_in_{int(time.time()*1000)}_{pid:02x}.bin", "wb").write(pkt)
     if pid == 0x01:
-        proto = struct.unpack(">I", pkt[1:5])[0]; log(f"   LOGIN protocol={proto}")
+        proto = struct.unpack(">I", pkt[1:5])[0]; log(f"   LOGIN protocol={proto}"); read_login(pkt)
         load_plate()
         if ENCRYPT:
             hs = make_handshake_packet(pkt)
@@ -1995,16 +2174,20 @@ def on_game_packet(pkt):
         log("   ClientToServerHandshake received -> encryption works! sending PlayStatus + ResourcePacksInfo")
         send_game(pk_play_status(0), pk_resource_packs_info(), *([pk_resource_pack_stack()] if EARLY_STACK else []))
     elif pid == 0x1e: handle_tap(pkt)
-    elif pid == 0x1f: handle_equip(pkt)
-    elif pid == 0x13: track_move(pkt)
+    elif pid == 0x1f: handle_equip(pkt); show_hand(pkt)
+    elif pid == 0x13: track_move(pkt); show_move(pkt)
     elif pid == 0x1b: note_eating(pkt)
-    elif pid == 0x2c: STATS["animate"] += 1; itemfx_swing()
+    elif pid == 0x2c:
+        STATS["animate"] += 1; itemfx_swing()
+        if LIFE["on"]: send_others(pk_animate(1, CUR.rid))
     elif pid == 0x80: handle_inventory_data(pkt)
     elif pid == 0x81:      # GenoaOpenInventory (129): the client sends it when the inventory screen opens -> answer with the full inventory (GenoaInventoryData)
         log("   client opened the inventory -> sending GenoaInventoryData")
         try: send_game(pk_genoa_inventory())
         except Exception as e: log(f"   inventory reply failed: {e!r}")
-    elif pid == 0x89: note_transform(pkt)
+    elif pid in (0x83, 0x84, 0x89):                               # where the plate stands in the room: the real server also just passed these on to the others (032a15ac, 032a15c4, 032a1d30)
+        if pid == 0x89: note_transform(pkt)
+        if LIFE["on"]: send_others(pkt)
     elif pid == 0x92: start_leaving()
     elif pid == 0x24: handle_player_action(pkt)
     elif pid == 0x45:
@@ -2046,13 +2229,13 @@ def handle_payload(p, dst):
     elif pid == 0x00:
         send_reliable(b"\x03" + p[1:9] + struct.pack(">Q", int((time.time() - t0) * 1000)))
     elif pid == 0x13: log("RakNet: client new incoming connection")
-    elif pid == 0x15: (log("RakNet: client DISCONNECT"), mods_left(), drops_flush(), MOBS.reset(), LIFE.update(on=False), end_knockout())
+    elif pid == 0x15: (log("RakNet: client DISCONNECT"), mods_left(), out_of_world(), forget_guest())
     elif pid == 0xfe: on_game_frame(p)
     else: log(f"   frame id=0x{pid:02x} {hx(p)}")
 
 # Reliable-ordered frames from the client must be handled strictly in order and only once: the game stream is a CFB8 cipher with a
 # running checksum counter, so one late retransmit processed out of order (or twice) desyncs everything after it.
-rx = {"next": {}, "held": {}}      # per ordering channel: next expected order index, frames waiting for their turn
+rx = Mine("rx", {"next": {}, "held": {}})      # per ordering channel: next expected order index, frames waiting for their turn
 
 def deliver_ordered(chan, oi, payload, dst):
     nxt = rx["next"].get(chan)
@@ -2090,7 +2273,7 @@ def parse_frames(d, dst):
         else: handle_payload(full, dst)
 
 # ---------- mods: everything they can reach goes through this list ----------
-JOINED = {"on": False}
+JOINED = Mine("JOINED", {"on": False})
 def mods_join():
     if not JOINED["on"]: JOINED["on"] = True; MODS.fire("player_join", player=MODS.player())
 def mods_left():
@@ -2134,21 +2317,12 @@ def autosave():
     except OSError as e: WORLD.dirty = True; log(f"   autosave failed: {e!r}")
     n = time.time(); AUTOSAVE["at"] = n + max(1.0, (n - t) * 20)      # a plate with very many changes takes longer to write: then a bit less often
 s.settimeout(0.04)
-while True:
-    autosave()
-    try: data, dst = s.recvfrom(8192)
-    except socket.timeout:
-        if st.get("client"):
-            try: tick_input()
-            except Exception as e: log(f'   input tick error {e!r}')
-        continue
-    pid = data[0]; st["client"] = dst
-    try: tick_input()
-    except Exception as e: log(f'   input tick error {e!r}')
-    if pid in (0x01, 0x02):
-        motd = f"MCPE;Genoa Local;1;1.0;0;10;{GUID};Buildplate;Creative;1;{PORT};{PORT};".encode()
-        s.sendto(b"\x1c" + data[1:9] + struct.pack(">Q", GUID) + MAGIC + struct.pack(">H", len(motd)) + motd, dst)
-    elif pid == 0x05:
+def answer_ping(data, dst):
+    motd = f"MCPE;Genoa Local;1;1.0;0;10;{GUID};Buildplate;Creative;1;{PORT};{PORT};".encode()
+    s.sendto(b"\x1c" + data[1:9] + struct.pack(">Q", GUID) + MAGIC + struct.pack(">H", len(motd)) + motd, dst)
+def handle_datagram(data, dst):
+    pid = data[0]; st["client"] = dst; CUR.seen = time.time()
+    if pid == 0x05:
         s.sendto(b"\x06" + MAGIC + struct.pack(">Q", GUID) + b"\x00" + struct.pack(">H", len(data) + 28), dst)
     elif pid == 0x07:
         mtu = struct.unpack(">H", data[24:26])[0]
@@ -2172,3 +2346,24 @@ while True:
     elif 0x80 <= pid <= 0x8f:
         s.sendto(b"\xc0" + struct.pack(">H", 1) + b"\x01" + data[1:4], dst)
         parse_frames(data, dst)
+
+def _plate_for_guests():
+    """what the guest's game asks its own server about the place it goes to"""
+    import buildplates; return buildplates.instance_of(plates.pid(plates.active()))
+def _main():
+    if os.environ.get("MCE_DOOR", "1") != "0":
+        import guests; guests.open_door(TICKETS, log, lambda: HOST.on, PORT, _plate_for_guests, BIND)
+    while True:
+        autosave()
+        wait = min([0.04] + [e[0] - time.time() for e in LATER]); s.settimeout(max(0.001, wait))
+        try: data, dst = s.recvfrom(8192)
+        except socket.timeout: tick_all(); continue
+        except ConnectionResetError: continue                     # Windows: a phone that is gone answered "nobody here"
+        if not data: continue
+        if ONLY_HERE and dst[0] not in TICKETS and not dst[0].startswith("127."): continue
+        if data[0] in (0x01, 0x02): answer_ping(data, dst); continue
+        p = player_for(dst)
+        if p is None: continue
+        tick_all()
+        if p in PLAYERS: as_player(p, handle_datagram, data, dst)
+if __name__ == "__main__": _main()

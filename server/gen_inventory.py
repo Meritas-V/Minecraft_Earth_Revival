@@ -23,7 +23,7 @@ STARTER = [
     ("wooden_pickaxe", "Item", "Equipment"), ("stone_pickaxe", "Item", "Equipment"), ("iron_pickaxe", "Item", "Equipment"), ("diamond_pickaxe", "Item", "Equipment"),
     ("wooden_axe", "Item", "Equipment"), ("stone_axe", "Item", "Equipment"), ("iron_axe", "Item", "Equipment"), ("diamond_axe", "Item", "Equipment"),
 ]
-import blockdefs, itemdefs
+import blockdefs, itemdefs, journal
 FULL = itemdefs.FULL
 if FULL: STARTER = [(k, v["type"], v["cat"]) for k, v in itemdefs.ITEMS.items()]      # 13 Dec: the whole 1.14-era item list, see itemdefs.py
 else: STARTER += [(n, "Block", "Construction") for n in blockdefs.EXTRA_BLOCK_NAMES] + [(n, "Item", "Items") for n in blockdefs.EXTRA_ITEM_NAMES]
@@ -115,8 +115,8 @@ def catalog_entry(key, typ, cat, v):
         "id": item_id(key),
         "item": {"name": CLIENT_NAME.get(name, name), "aux": aux, "type": typ, "useType": use_type(name, typ, v["use"]), "tapSpeed": None, "heal": None, "nutrition": None,
                  "mobDamage": None, "blockDamage": (TOOLS[name][1] if name in TOOLS else BLOCK_DAMAGE), "health": None, "blockMetadata": block_meta, "itemMetadata": item_meta,
-                 "boostMetadata": food_boost(name), "journalMetadata": None, "audioMetadata": v["audio"], "clientProperties": {}},
-        "rarity": name[18:].capitalize() if typ == "AdventureScroll" else "Common", "category": cat, "burnRate": ({"burnTime": itemdefs.FUEL[name][0], "heatPerSecond": itemdefs.FUEL[name][1]} if FULL and name in itemdefs.FUEL and (name != "coal" or aux in (0, 1)) else (None if FULL else {"coal": {"burnTime": 80, "heatPerSecond": 10}, "log": {"burnTime": 15, "heatPerSecond": 5}, "planks": {"burnTime": 15, "heatPerSecond": 5}}.get(name))), "fuelReturnItems": [], "consumeReturnItems": [],
+                 "boostMetadata": food_boost(name), "journalMetadata": journal.meta(key), "audioMetadata": v["audio"], "clientProperties": {}},
+        "rarity": itemdefs.rarity(key), "category": cat, "burnRate": ({"burnTime": itemdefs.FUEL[name][0], "heatPerSecond": itemdefs.FUEL[name][1]} if FULL and name in itemdefs.FUEL and (name != "coal" or aux in (0, 1)) else (None if FULL else {"coal": {"burnTime": 80, "heatPerSecond": 10}, "log": {"burnTime": 15, "heatPerSecond": 5}, "planks": {"burnTime": 15, "heatPerSecond": 5}}.get(name))), "fuelReturnItems": [], "consumeReturnItems": [],
         "deprecated": False, "stacks": True, "fragmentsRequired": 0,
         "experience": 0, "experiencePoints": {k: 0 for k in XP_KEYS},
     }

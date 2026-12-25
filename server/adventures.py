@@ -1,6 +1,6 @@
 """Adventure crystals: the one running adventure and the web calls around it. The world itself is made by advgen.py.
 A crystal is an item (adventure_crystal_common ... _legendary). Activating it uses it up and puts a private adventure on the map; opening that starts the world like a plate.
-Rules (Marcel): no timer, nothing is lost when you die, but dying throws you out and the place is gone. Leaving by yourself keeps it, you can come back until you die or start another crystal.
+Our rules: no timer, nothing is lost when you die, but dying throws you out and the place is gone. Leaving by yourself keeps it, you can come back until you die or start another crystal.
 adventure.json = the running one. What the client reads: notes MENUS_NOTES.txt section 2 and 7."""
 import json, os, random, re, time, uuid
 HERE = os.path.dirname(os.path.abspath(__file__)); FILE = os.path.join(HERE, "adventure.json")
@@ -38,6 +38,10 @@ def end(why):
     d = load()
     if d.get("kind") and not d.get("ended"): d["ended"] = why; store(d); return True
     return False
+def played():
+    """left alive: one line in the Activity Log, only the first time"""
+    d = load()
+    if d.get("kind") and not d.get("ended") and not d.get("logged"): import journal; d["logged"] = True; store(d); journal.log("AdventurePlayed", gameplayMode="PlayerAdventure")
 def clean(d):
     """the saves of an adventure that is over"""
     for e in (".json", ".mobs.json", ".chests.json"):
@@ -79,7 +83,7 @@ def handle(method, path, body_text):
         import buildplates, plates
         d = running()
         if not d: print("           [adventure] nothing is running", flush=True); return 404, env(None)
-        plates.set_adventure(); print(f"           [adventure] opening {d['rarity']} {d['kind']} {d['size']}x{d['size']}", flush=True)
+        plates.set_adventure(); import guests; guests.new_invite(); print(f"           [adventure] opening {d['rarity']} {d['kind']} {d['size']}x{d['size']}", flush=True)
         return 200, env(buildplates.instance_of(m[1]))
     return None
 

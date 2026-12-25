@@ -172,7 +172,7 @@ class Mobs:
         """event(eid, id) -> packet; drop(name, count, cell); player() -> (x,y,z) or None; hurt_player(type, damage, pos, cause); give(item key) -> bool"""
         self.send, self.log, self.world, self.H = send, log, world, height
         self.event, self.drop, self.player, self.hurt_player, self.give, self.hold = event, drop, player, hurt_player, give, hold
-        self.effect, self.mods = effect, mods
+        self.effect, self.mods, self.victim = effect, mods, None          # victim = where the last hit on a player landed: the player closest to it was meant
         self.live, self.shots, self.next = {}, {}, 6000
         self.kind, self.path, self.start_at, self.last, self.calm = "overworld", None, None, 0.0, 0.0
         self.next_spawn = {"passive": 0.0, "hostile": 0.0}; self.saved = 0.0
@@ -237,6 +237,12 @@ class Mobs:
         if aux in HELD and self.hold: self.send(self.hold(eid, HELD[aux]))
         self.log(f"   MOB {eid} {ident} at ({x:.1f},{y},{z:.1f})")
         return eid
+    def show(self, send):
+        """for somebody who comes in later: the names and every mob that is there"""
+        if ACTOR_LIST: send(pk_actor_list()[0])
+        for eid, m in self.live.items():
+            ident, body = D[m["aux"]][:2]; w, h, _ = BODY[body]; send(pk_add(eid, ident, m["x"], m["y"], m["z"], m["yaw"], w, h))
+            if m["aux"] in HELD and self.hold: send(self.hold(eid, HELD[m["aux"]]))
     def place(self, aux, x, y, z):
         """from the inventory, into the cell x,y,z"""
         if aux not in D or self.block(x, y, z) not in SOFT | WATER: return False
@@ -343,7 +349,7 @@ class Mobs:
             near = [(math.dist((m["x"], m["y"], m["z"]), (o["x"], o["y"], o["z"])), k) for k, o in self.live.items() if D[o["aux"]][2] == "hostile" and not o["dead"]]
             if near and min(near)[0] < 14: o = self.live[min(near)[1]]; return min(near)[1], (o["x"], o["y"] + 1, o["z"])
         if mood == "passive" or (mood == "hostile" and now < self.calm) or (mood in ("neutral", "golem") and now > m["angry"]): return None
-        p = self.player() if self.player else None
+        p = self.player((m["x"], m["y"], m["z"])) if self.player else None
         if not p or not self.near_plate(p) or math.dist(p, (m["x"], m["y"], m["z"])) >= SIGHT: return None
         return ("player", p)
     def near_plate(self, p):
@@ -395,7 +401,7 @@ class Mobs:
         elif dist <= REACH and self.reaches(m, (tx, ty, tz)):
             m["atk"] = now + 1.0; out.append(self.event(eid, 4)); self.strike(who, aux, dmg, (m["x"], m["y"], m["z"]), 2)      # 4 = attack animation
     def strike(self, who, aux, dmg, pos, cause):
-        if who == "player": self.hurt_player(FULL_TYPE.get(aux, aux), dmg, pos, cause)
+        if who == "player": self.victim = pos; self.hurt_player(FULL_TYPE.get(aux, aux), dmg, pos, cause)
         elif who in self.live and not self.live[who]["dead"]: self.hurt(who, self.live[who], dmg, pos, loot=False)
     def shoot(self, now, eid, aux, dmg, who, a, b, out):
         """works out the whole flight at once: the path, tick by tick, until it hits a block or leaves the area"""
@@ -420,7 +426,7 @@ class Mobs:
         if s.get("sent") != k: s["sent"] = k; out.append(pk_fly(sid, s["path"][k], *s["ang"][k]))
     def touches(self, s, a, b):
         """does the piece of flight a -> b go through whoever it was shot at (player: from the phone 1.5 blocks down, about as wide as a person)"""
-        if s["who"] == "player": t = self.player() if self.player else None; lo, hi, r = -1.5, 0.2, 0.65
+        if s["who"] == "player": t = self.player(a) if self.player else None; lo, hi, r = -1.5, 0.2, 0.65
         else:
             o = self.live.get(s["who"]); t = o and (o["x"], o["y"], o["z"]); w, h, _ = BODY[D[o["aux"]][1]] if o else (0, 0, 0); lo, hi, r = 0.0, h, w / 2 + 0.3
         if not t: return False
@@ -443,7 +449,7 @@ class Mobs:
                 if s["i"] >= last:
                     s["end"] = now + (ARROW_STAYS if s["stuck"] and s["ident"] == "minecraft:arrow" else 0.1); self.land(sid, s, s["path"][last], out)
                     if s["ident"] == "minecraft:splash_potion" and s["stuck"]:         # the splash still reaches you when it breaks close by
-                        t = self.player() if s["who"] == "player" and self.player else None
+                        t = self.player(s["path"][last]) if s["who"] == "player" and self.player else None
                         if t and math.dist((t[0], t[1] - 1.0, t[2]), s["path"][last]) < 3 and self.sees(s["path"][last], t): self.strike("player", s["aux"], max(1, s["dmg"] // 2), s["path"][last], 3)
             if sid in self.shots and not s["end"]: self.ahead(sid, s, out)
     def land(self, sid, s, p, out):
